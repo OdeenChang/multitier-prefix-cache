@@ -490,6 +490,7 @@ Row2 run_2tier(const std::string& tname, const std::string& tier, bool copy_keep
     blks.reserve(max_len_hint + 16);
     std::vector<int32_t> s1(max_len_hint + 16);
     std::vector<uint8_t> hit2_flag(max_len_hint + 16);
+    std::vector<uint16_t> pre_t2_hits(max_len_hint + 16, 0);
     std::vector<EvictedBlock> ev1, ev2;
 
     double p_new = 0.5, p_ver = 0.9;
@@ -508,7 +509,11 @@ Row2 run_2tier(const std::string& tname, const std::string& tier, bool copy_keep
         ri++;
         int L = static_cast<int>(blks.size());
         if (L == 0 || L > C1) continue;
-        if (static_cast<int>(s1.size()) < L) { s1.resize(L); hit2_flag.resize(L); }
+        if (static_cast<int>(s1.size()) < L) {
+            s1.resize(L);
+            hit2_flag.resize(L);
+            pre_t2_hits.resize(L, 0);
+        }
 
         // 1. Lookup HBM (strict prefix-closed if pc1!)
         int h1 = 0, h1_prefix = 0;
@@ -526,6 +531,7 @@ Row2 run_2tier(const std::string& tname, const std::string& tier, bool copy_keep
                 h1_broken = true;
             }
             hit2_flag[i] = 0;
+            pre_t2_hits[i] = 0;
         }
 
         // 2. Lookup Tier-2 and compute EXACT additive & causal-overlap latencies!
@@ -536,27 +542,21 @@ Row2 run_2tier(const std::string& tname, const std::string& tier, bool copy_keep
             for (int i = h1_prefix; i < L; ++i) r_comp += A + B * i;
             req_add = req_ovl = r_comp;
         } else if (pol == Pol2::BLIND_PC_PC) {
-            // Prefix-closed T2: can only serve contiguous prefix starting at h1_prefix while in T2!
-            // (Or if T2 holds [0..e2), blocks [h1_prefix..e2) hit in T2!)
             double r_io = 0.0, r_comp = 0.0;
             bool t2_broken = false;
-            // Verify prefix [0..h1_prefix-1] is either in HBM (already checked!) and T2 continues from h1_prefix
-            // Actually under PC-T2, any block i in T2 implies [0..i] is in T2, so checking i in T2 sequentially suffices!
             for (int i = h1_prefix; i < L; ++i) {
-                if (!t2_broken && t2.find(blks[i]) != -1) {
-                    hit2_flag[i] = 1; h2++; rd2++; r_io += tau_r;
+                int32_t p2 = (!t2_broken) ? t2.find(blks[i]) : -1;
+                if (p2 != -1) {
+                    hit2_flag[i] = 1; pre_t2_hits[i] = t2.pool[p2].hit_cnt;
+                    h2++; rd2++; r_io += tau_r;
                 } else {
                     t2_broken = true;
                     r_comp += A + B * i;
                 }
             }
             req_add = r_io + r_comp;
-            // In PC+PC, [h1_prefix..e2) is read from T2 first, then [e2..L) is computed on GPU -> NO parallel overlap!
             req_ovl = r_io + r_comp;
         } else if (contig_t2) {
-            // 100% ZERO-MSA Stock Engine Contiguous Split!
-            // HBM served [0, h1_prefix). Find BEST single contiguous segment [best_s, best_e) in [h1_prefix, L)
-            // of T2-resident blocks with c(i) > tau_r!
             int best_s = L, best_e = L;
             double best_gain = 0.0;
             int cur_s = -1;
@@ -580,24 +580,29 @@ Row2 run_2tier(const std::string& tname, const std::string& tier, bool copy_keep
             double comp_pre = 0.0, io_seg = 0.0, comp_post = 0.0;
             if (best_gain > 0.0) {
                 for (int i = h1_prefix; i < best_s; ++i) comp_pre += A + B * i;
-                for (int i = best_s; i < best_e; ++i) { hit2_flag[i] = 1; h2++; rd2++; io_seg += tau_r; }
+                for (int i = best_s; i < best_e; ++i) {
+                    int32_t p2 = t2.find(blks[i]);
+                    hit2_flag[i] = 1;
+                    pre_t2_hits[i] = (p2 != -1) ? t2.pool[p2].hit_cnt : 0;
+                    h2++; rd2++; io_seg += tau_r;
+                }
                 for (int i = best_e; i < L; ++i) comp_post += A + B * i;
                 req_add = comp_pre + io_seg + comp_post;
-                // EXACT CAUSAL PARALLEL OVERLAP: [h1_prefix, best_s) || [best_s, best_e), then [best_e, L)!
                 req_ovl = std::max(comp_pre, io_seg) + comp_post;
             } else {
                 for (int i = h1_prefix; i < L; ++i) comp_pre += A + B * i;
                 req_add = req_ovl = comp_pre;
             }
         } else {
-            // Gap-tolerant Tier-2 policies (BLIND_GT_GT, SMARTREAD, FREQGATED, SYM_LANDLORD, DEPTHGATE, SPLITTIER_GT_APL)
             double r_comp = 0.0, r_io = 0.0;
             for (int i = 0; i < L; ++i) {
                 if (s1[i] != -1) continue;
                 double c = A + B * i;
-                if (t2.find(blks[i]) != -1) {
+                int32_t p2 = t2.find(blks[i]);
+                if (p2 != -1) {
                     if (pol == Pol2::BLIND_GT_GT || tau_r < c) {
-                        hit2_flag[i] = 1; h2++; rd2++; r_io += tau_r;
+                        hit2_flag[i] = 1; pre_t2_hits[i] = t2.pool[p2].hit_cnt;
+                        h2++; rd2++; r_io += tau_r;
                     } else {
                         r_comp += c;
                     }
@@ -728,26 +733,39 @@ Row2 run_2tier(const std::string& tname, const std::string& tier, bool copy_keep
             }
         }
 
-        // 4. Insert / touch current request blocks in HBM (using TRUE hit2_flag[i] service-source snapshot!)
+        // 4. Exclusive leaf-to-root removal, then insert / touch current request blocks in HBM
+        //    Cleanly separates:
+        //      - served_t2 (service-time snapshot: hit2_flag[i] != 0) for hit metadata & APL reuse signal
+        //      - has_t2_backing (post-update T2 presence) for HBM telescoping eviction-cost credit cap!
+        if (!copy_keep && eff_C2 > 0) {
+            // Leaf-to-root removal ensures all linear-chain blocks leave T2 before their parents!
+            // (Under pc2=true on branching radix trees, shared ancestors with other active T2 sibling
+            // subtrees remain in T2 while sibling children exist; all non-PC policies are strictly Exclusive.)
+            for (int i = L - 1; i >= 0; --i) {
+                int32_t p2 = t2.find(blks[i]);
+                if (p2 != -1 && (!pc2 || t2.pool[p2].child_cnt == 0)) {
+                    t2.remove_slot(p2);
+                }
+            }
+        }
         double r_hat = std::clamp(p_new / std::max(0.05, p_ver), r_min, 1.0);
         for (int i = 0; i < L; ++i) {
             uint64_t bid = blks[i];
             uint64_t pbid = (i == 0) ? 0 : blks[i - 1];
             double c = A + B * i;
             int32_t p1 = s1[i];
-            bool was_t2 = (hit2_flag[i] != 0);
-            int32_t p2 = (was_t2 && eff_C2 > 0) ? t2.find(bid) : -1;
-            bool in_gh = (p1 == -1 && !was_t2 &&
+            bool served_t2 = (hit2_flag[i] != 0);
+            int32_t p2_now = (eff_C2 > 0) ? t2.find(bid) : -1;
+            bool has_t2_backing = (p2_now != -1);
+            bool in_gh = (p1 == -1 && !served_t2 &&
                           (pol == Pol2::CONTIGSPLIT_APL || pol == Pol2::SPLITTIER_GT_APL) &&
                           ghost.contains(bid));
             uint16_t prev_h = 0;
-            if (was_t2 && p2 != -1) {
-                prev_h = t2.pool[p2].hit_cnt + 1;
-                if (!copy_keep) {
-                    if (!pc2 || t2.pool[p2].child_cnt == 0) t2.remove_slot(p2);
-                } else {
+            if (served_t2) {
+                prev_h = pre_t2_hits[i] + 1;
+                if (copy_keep && p2_now != -1) {
                     double w2 = (pol == Pol2::SYM_LANDLORD) ? c : std::max(1.0, c - tau_r);
-                    t2.touch_existing(p2, w2);
+                    t2.touch_existing(p2_now, w2);
                 }
                 if (pol == Pol2::CONTIGSPLIT_APL || pol == Pol2::SPLITTIER_GT_APL) {
                     p_new = (1.0 - eta) * p_new + eta * 1.0;
@@ -756,23 +774,22 @@ Row2 run_2tier(const std::string& tname, const std::string& tier, bool copy_keep
                 p_new = (1.0 - eta) * p_new + eta * 1.0;
             }
 
-            // HBM weight (Theorem 2 Telescoping Decomposition: v1 = min(c, tau_r)!)
+            // HBM weight (Theorem 2 Telescoping Decomposition: v1 = min(c, tau_r) whenever T2-backed!)
             double w1 = c;
             if (pol == Pol2::CONTIGSPLIT_SR_LL) {
-                // Exact Telescoping Tier-1 weight: capped at tau_r if backed in T2 (or tau_r + tau_w if offloadable)!
-                w1 = (was_t2) ? std::min(c, tau_r) : std::min(c, tau_r + tau_w);
+                w1 = has_t2_backing ? std::min(c, tau_r) : std::min(c, tau_r + tau_w);
             } else if (pol == Pol2::CONTIGSPLIT_APL || pol == Pol2::SPLITTIER_GT_APL) {
-                bool ver = (p1 != -1) || was_t2 || in_gh;
+                bool ver = (p1 != -1) || served_t2 || in_gh;
                 uint16_t hc = (p1 != -1) ? (t1.pool[p1].hit_cnt + 1) : prev_h;
                 double mult = ver ? std::min(M_max, 1.0 + 0.2 * std::log1p(hc)) : r_hat;
                 double pe = ver ? std::max(0.5, p_ver) : std::max(0.05, p_new);
                 bool off_ok = (c > tau_r) && (pe * (c - tau_r) > tw_gate);
-                double eff1 = was_t2 ? std::min(c, tau_r) : (off_ok ? std::min(c, tau_r + tau_w / pe) : c);
+                double eff1 = has_t2_backing ? std::min(c, tau_r) : (off_ok ? std::min(c, tau_r + tau_w / pe) : c);
                 w1 = mult * eff1;
             }
 
             if (p1 == -1) {
-                t1.insert_new(bid, pbid, i, w1, prev_h, (was_t2 || in_gh) ? 0 : 1, ri);
+                t1.insert_new(bid, pbid, i, w1, prev_h, (served_t2 || in_gh) ? 0 : 1, ri);
             } else {
                 t1.touch_existing(p1, w1);
             }
@@ -835,6 +852,8 @@ Row3 run_3tier(const std::string& tname, int C1, int C2, int C3,
 
     std::vector<uint64_t> blks; blks.reserve(max_len_hint + 16);
     std::vector<int32_t> s1(max_len_hint + 16);
+    std::vector<uint8_t> src_tier(max_len_hint + 16, 3); // 0=HBM, 1=T2, 2=T3, 3=Recompute
+    std::vector<uint16_t> pre_low_hits(max_len_hint + 16, 0);
     std::vector<EvictedBlock> ev1, ev2, ev3;
 
     double p_new = 0.5, p_ver = 0.9;
@@ -849,7 +868,11 @@ Row3 run_3tier(const std::string& tname, int C1, int C2, int C3,
         ri++;
         int L = static_cast<int>(blks.size());
         if (L == 0 || L > C1) continue;
-        if (static_cast<int>(s1.size()) < L) s1.resize(L);
+        if (static_cast<int>(s1.size()) < L) {
+            s1.resize(L);
+            src_tier.resize(L, 3);
+            pre_low_hits.resize(L, 0);
+        }
 
         int h1 = 0, h2 = 0, h3 = 0;
         double rf = 0.0, lat = 0.0;
@@ -859,16 +882,33 @@ Row3 run_3tier(const std::string& tname, int C1, int C2, int C3,
             rf += c;
             int32_t p1 = t1.find(bid);
             s1[i] = p1;
+            src_tier[i] = 3;
+            pre_low_hits[i] = 0;
             if (p1 != -1) {
+                src_tier[i] = 0;
                 h1++; t1.pool[p1].pin_req = ri;
-            } else if (t2.find(bid) != -1) {
-                if (pol == Pol3::BLIND_3TIER || tr1 < c) { h2++; lat += tr1; }
-                else lat += c;
-            } else if (t3.find(bid) != -1) {
-                if (pol == Pol3::BLIND_3TIER || tr2 < c) { h3++; lat += tr2; }
-                else lat += c;
             } else {
-                lat += c;
+                int32_t p2 = t2.find(bid);
+                if (p2 != -1) {
+                    if (pol == Pol3::BLIND_3TIER || tr1 < c) {
+                        src_tier[i] = 1; pre_low_hits[i] = t2.pool[p2].hit_cnt;
+                        h2++; lat += tr1;
+                    } else {
+                        lat += c; // Skipped T2 read -> recomputed!
+                    }
+                } else {
+                    int32_t p3 = t3.find(bid);
+                    if (p3 != -1) {
+                        if (pol == Pol3::BLIND_3TIER || tr2 < c) {
+                            src_tier[i] = 2; pre_low_hits[i] = t3.pool[p3].hit_cnt;
+                            h3++; lat += tr2;
+                        } else {
+                            lat += c; // Skipped T3 read -> recomputed!
+                        }
+                    } else {
+                        lat += c;
+                    }
+                }
             }
         }
         tot_b += L; h1_tot += h1; h2_tot += h2; h3_tot += h3;
@@ -955,39 +995,52 @@ Row3 run_3tier(const std::string& tname, int C1, int C2, int C3,
             }
         }
 
-        // Insert / touch HBM
+        // Insert / touch HBM using TRUE service-source snapshot (src_tier[i], pre_low_hits[i])
+        // cleanly separated from post-eviction lower-tier backing (has_t2_back, has_t3_back)!
         double r_hat = std::clamp(p_new / std::max(0.05, p_ver), r_min, 1.0);
         for (int i = 0; i < L; ++i) {
             uint64_t bid = blks[i];
             double c = A + B * i;
             int32_t p1 = s1[i];
-            int32_t p2 = (p1 == -1) ? t2.find(bid) : -1;
-            int32_t p3 = (p1 == -1 && p2 == -1) ? t3.find(bid) : -1;
-            bool was_low = (p2 != -1 || p3 != -1);
-            bool in_gh = (p1 == -1 && !was_low && pol == Pol3::TELESCOPE_3TIER_APL && gh2.contains(bid));
+            bool served_t2 = (src_tier[i] == 1);
+            bool served_t3 = (src_tier[i] == 2);
+            bool served_low = (served_t2 || served_t3);
+            int32_t p2_now = t2.find(bid);
+            int32_t p3_now = t3.find(bid);
+            bool has_t2_back = (p2_now != -1);
+            bool has_t3_back = (p3_now != -1);
+            bool in_gh = (p1 == -1 && !served_low && pol == Pol3::TELESCOPE_3TIER_APL && gh2.contains(bid));
             uint16_t prev_h = 0;
-            if (p2 != -1) {
-                prev_h = t2.pool[p2].hit_cnt + 1;
-                t2.touch_existing(p2, (pol == Pol3::SYM_LL_3TIER) ? c : std::max(1.0, std::min(c, tr2) - tr1));
-            } else if (p3 != -1) {
-                prev_h = t3.pool[p3].hit_cnt + 1;
-                t3.touch_existing(p3, (pol == Pol3::SYM_LL_3TIER) ? c : std::max(1.0, c - tr2));
+            if (served_t2) {
+                prev_h = pre_low_hits[i] + 1;
+                if (p2_now != -1) {
+                    t2.touch_existing(p2_now, (pol == Pol3::SYM_LL_3TIER) ? c : std::max(1.0, std::min(c, tr2) - tr1));
+                }
+            } else if (served_t3) {
+                prev_h = pre_low_hits[i] + 1;
+                if (p3_now != -1) {
+                    t3.touch_existing(p3_now, (pol == Pol3::SYM_LL_3TIER) ? c : std::max(1.0, c - tr2));
+                }
             }
-            if ((was_low || in_gh) && pol == Pol3::TELESCOPE_3TIER_APL) {
+            if ((served_low || in_gh) && pol == Pol3::TELESCOPE_3TIER_APL) {
                 p_new = (1.0 - eta) * p_new + eta * 1.0;
             }
             double w1 = c;
             if (pol == Pol3::TELESCOPE_3TIER_LL) {
-                w1 = (p2 != -1) ? std::min(c, tr1) : std::min(c, tr1 + tw1);
+                w1 = has_t2_back ? std::min(c, tr1)
+                                 : (has_t3_back ? std::min(c, std::min(tr2, tr1 + tw1)) : std::min(c, tr1 + tw1));
             } else if (pol == Pol3::TELESCOPE_3TIER_APL) {
-                bool ver = (p1 != -1) || was_low || in_gh;
+                bool ver = (p1 != -1) || served_low || in_gh;
                 uint16_t hc = (p1 != -1) ? (t1.pool[p1].hit_cnt + 1) : prev_h;
                 double mult = ver ? std::min(M_max, 1.0 + 0.2 * std::log1p(hc)) : r_hat;
                 double pe = ver ? std::max(0.5, p_ver) : std::max(0.05, p_new);
-                double eff1 = (p2 != -1) ? std::min(c, tr1) : ((c > tr1 && pe * (c - tr1) > tw1) ? std::min(c, tr1 + tw1 / pe) : c);
+                double eff1 = has_t2_back
+                    ? std::min(c, tr1)
+                    : ((c > tr1 && pe * (c - tr1) > tw1) ? std::min(c, tr1 + tw1 / pe)
+                                                         : (has_t3_back ? std::min(c, tr2) : c));
                 w1 = mult * eff1;
             }
-            if (p1 == -1) t1.insert_new(bid, 0, i, w1, prev_h, (was_low || in_gh) ? 0 : 1, ri);
+            if (p1 == -1) t1.insert_new(bid, 0, i, w1, prev_h, (served_low || in_gh) ? 0 : 1, ri);
             else t1.touch_existing(p1, w1);
         }
     }

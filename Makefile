@@ -36,10 +36,10 @@ figures:
 	$(PY) scripts/make_figures.py
 
 paper: figures
-	cd paper && $(TECTONIC) main.tex
+	cd paper && $(TECTONIC) main.tex && $(TECTONIC) main_anonymous.tex
 
 audit:
 	$(PY) scripts/audit_paper_b.py
 
 clean:
-	rm -f verify_theorems multitier_benchmark closed_loop_2tier_crn paper/main.pdf
+	rm -f verify_theorems multitier_benchmark closed_loop_2tier_crn paper/main.pdf paper/main_anonymous.pdf

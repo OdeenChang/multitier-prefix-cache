@@ -1,38 +1,47 @@
-=== [Theorem 1] Unbounded Negative Utility of Blind Offloading (State-Machine Check) ===
-tau_r  tau_w  CK-Evict     Thm-CK-Ev    CK-Steady    Ex-Sim       Thm-Ex
-20.00005.0000 1.3828       1.3828       1.3793       1.7241       1.7241
-50.000012.50003.4569       3.4569       3.4483       4.3103       4.3103
-100.000025.00006.9138       6.9138       6.8966       8.6207       8.6207
-200.000050.000013.8276      13.8276      13.7931      17.2414      17.2414
-500.0000125.000034.5690      34.5690      34.4828      43.1034      43.1034
+=== [Theorem 1] Blind-PC+PC State-Machine Verification (L=64, R=50) ===
+tau_r  tau_w  CK-EvSim     CK-EvThm     CK-SSSim     Ex-Sim       Ex-Thm
+60.000015.00001.4494       1.4494       1.4458       1.8072       1.8072
+120.000030.00002.8988       2.8988       2.8916       3.6145       3.6145
+250.000062.50006.0392       6.0392       6.0241       7.5301       7.5301
+500.0000125.000012.0783      12.0783      12.0482      15.0602      15.0602
+1500.0000375.000036.2349      36.2349      36.1446      45.1807      45.1807
   [PASS] Theorem 1 state-machine ratios match finite-R & steady-state formulas to 1e-12!
 
 === [Theorem 2] Uncapped Sym-Landlord vs. Telescoping SplitTier-LL (Single-Object) ===
-k1   M=cD/tr q     Sym-LL Cost   Split-LL Cost Sim Ratio  Thm Ratio
-2    10      4     40400.0000    15100.0000    2.6755     2.6755
-4    10      6     121200.0000   25200.0000    4.8095     4.8095
-4    20      14    282800.0000   25200.0000    11.2222    11.2222
-4    40      29    585800.0000   25200.0000    23.2460    23.2460
-4    80      59    1191800.0000  25200.0000    47.2937    47.2937
-4    160     118   2383600.0000  25200.0000    94.5873    94.5873
-8    40      34    1373600.0000  45400.0000    30.2555    30.2555
-  [PASS] Theorem 2 exact Omega(c_max / tau_r) separation verified across k1 in {2,4,8} to 1e-9!
+  Boundary check (k1=3, tau_r=2, c_s=3): M=2.5 -> q=0 (rejected), M=3.1 (M*tau_r=6.2 > 2*c_s=6.0) -> q=1 (accepted)
+k1   M=cD/tr tau_r  q     Sym-LL Cost   Split-LL Cost Sim Ratio  Thm Ratio
+3    3.1000  2.0000 1     450.0000      550.0000      0.8182     0.8182
+2    10.0000 100.00004     40400.0000    15100.0000    2.6755     2.6755
+4    10.0000 100.00006     121200.0000   25200.0000    4.8095     4.8095
+4    20.0000 100.000014    282800.0000   25200.0000    11.2222    11.2222
+4    40.0000 100.000029    585800.0000   25200.0000    23.2460    23.2460
+4    80.0000 100.000059    1191800.0000  25200.0000    47.2937    47.2937
+4    160.0000100.0000118   2383600.0000  25200.0000    94.5873    94.5873
+8    40.0000 100.000034    1373600.0000  45400.0000    30.2555    30.2555
+  [PASS] Theorem 2 exact Omega(c_max / tau_r) separation & M*tau_r > 2*c_s boundary verified!
 
-=== [Theorem 3] Payback Condition, Strict Starvation & Partial-Prefix Tradeoff ===
-  Case 3a (High-tau_w boundary L=3, tau_w=10, R=1): payback=false -> 0 writes, OPT_PC_ContigSplit = OPT_GT_GT = 24.0000
-  Case 3b (Strict Starvation k2=10 <= d_r*+1=11): PC+PC gets 0 profitable reads (136.0000), ContigSplit gets all deep hits (121.0000, ratio=1.1240x)
-  Case 3c (Partial-Prefix Tradeoff L=10, d_r*=1, k2=16): PC+PC steady pin forfeits d={8,9} (34.0000) vs ContigSplit full deep suffix (19.0000, ratio=1.7895x)
-  [PASS] Theorem 3 all three regimes verified!
+=== [Theorem 3] Payback Boundary, Strict Starvation & Asymmetric Static Pinning ===
+  Case 3a-1 (High-tau_w L=3, tau_w=10, R=1): Recompute=24.0000 < Offload=42.0000 -> 0 writes unique optimum
+  Case 3a-2 (Tie boundary L=3, tau_w=1, R=1): Recompute=24.0000 == Offload=24.0000 (>= gives existence, > gives uniqueness)
+  Case 3b (Strict Starvation k2=10 <= d_r*+1=11): PC+PC=136.0000 vs ContigSplit=121.0000
+  Case 3c-1 (Asym Static Pin L=4, k2=4, tau_w=2, R=10): Sym-PC+PC=220.0000 > Asym-PC+PC(nA=4,nB=0)=198.0000 > ContigSplit=168.0000
+  Case 3c-2 (Partial-Prefix L=10, k2=16): PC+PC=34.0000 vs ContigSplit=19.0000
+  [PASS] Theorem 3 all boundary, tie, starvation, and asymmetric-pinning regimes verified!
 
 === [Theorem 4] Parallel Compute-IO Overlap Minimax (Exact Discrete Check) ===
-  Standard (L=128)     d_cont=79.2906  d_int*=79   T_par=3920.0000 (GPU=9408.0000, IO=10240.0000)
-  Edge (L=2,a=1,b=16)  d_cont=1.5151   d_int*=1    T_par=16.0000   (GPU=18.0000, IO=32.0000)
-  Partial-HBM (h=20)   d_cont=81.5855  d_int*=82   T_par=3751.0000 (GPU=9018.0000, IO=8640.0000)
+  Standard (L=128)     d_cont=79.2906  d_int*=79   T_par=3920.0000
+  Edge (L=2,a=1,b=16)  d_cont=1.5151   d_int*=1    T_par=16.0000  
+  Partial-HBM (h=20)   d_cont=81.5855  d_int*=82   T_par=3751.0000
   [PASS] Theorem 4 argmin_{floor,ceil} matches exact discrete scan to 1e-12!
 
-=== [Theorem 5] Ski-Rental Isolated-Block 2-Competitive Bound (Divisible & Non-Divisible) ===
+=== [Theorem 5(1)] Virtual-Telescope-LL: HBM-Bypass Counterexample & HBM-Inserting Bound ===
+  Counterexample (D,S)^200: ALG=2210.0000, OPT_bypass=220.0000 (ratio=10.0455x -> 11x!), OPT_HBM_ins=2210.0000 (ratio=1.0000x <= 2.0)
+  Exact-DP 200-step check (h1=1,h2=1,k1=2,k2=4): ALG=555.0000, OPT_HBM_ins_exact=1248.0000, ratio=0.4447 <= bound=1.3333
+  [PASS] Theorem 5(1) HBM-bypass counterexample & HBM-inserting bound verified!
+
+=== [Theorem 5(2)] Ski-Rental Isolated-Block 2-Competitive Bound ===
   v=1.0000, w=100.0000 (r=ceil(w/v)=100, r*v+w=200.0000): max SR/OPT = 2.0000 at m=100 (<= 2.0000)
   v=0.6000, w=1.0000 (r=ceil(w/v)=2, r*v+w=2.2000): max SR/OPT = 1.8333 at m=2 (<= 2.0000)
   v=0.3700, w=1.0000 (r=ceil(w/v)=3, r*v+w=2.1100): max SR/OPT = 1.9009 at m=3 (<= 2.0000)
   v=0.9900, w=1.0000 (r=ceil(w/v)=2, r*v+w=2.9800): max SR/OPT = 1.5051 at m=2 (<= 2.0000)
-  [PASS] Theorem 5 exact Ski-Rental bound <= 2.0000 verified (including v=0.6, w=1.0)!
+  [PASS] Theorem 5(2) exact Ski-Rental bound <= 2.0000 verified (including v=0.6, w=1.0)!

@@ -227,8 +227,8 @@ def make_fig3():
     ax1.axhline(0, color="black", lw=0.8)
     ax1.set_xticks(x)
     ax1.set_xticklabels(tlabels)
-    ax1.set_ylabel("3-Tier NetLSR (%)")
-    ax1.set_title("(a) 3-Tier (HBM+RDMA+NVMe) NetLSR")
+    ax1.set_ylabel("3-Tier GT NetLSR (%)")
+    ax1.set_title("(a) 3-Tier GT (HBM+RDMA+NVMe)")
     ax1.legend(loc="lower right", fontsize=6.7, frameon=True, framealpha=0.92)
 
     # Panel (b): Write-Latency Sweep on Mooncake-Tool NVMe (exact integer t2_wr / 1000!)
@@ -282,7 +282,7 @@ def make_fig4():
     ax1.plot(ds, [r["wall_ttft_ms"] for r in sw], "o-", color="#006d2c", lw=2.0, ms=4.8,
              label="Parallel Split (Restore + 28L GPU)")
     ax1.plot(ds, [r["gpu_branch_ms"] for r in sw], "s--", color="#1f77b4", lw=1.3, ms=3.8,
-             label="GPU Shallow Recompute [0, d*)")
+             label="GPU Branch [0, d*) (device sync)")
     ax1.plot(ds, [r["io_branch_ms"] for r in sw], "^:", color="#d62728", lw=1.3, ms=3.8,
              label="Cold Samsung NVMe [d*, 8192)")
     t0 = sw[0]["wall_ttft_ms"]
@@ -335,20 +335,23 @@ def make_fig4():
 def make_fig5():
     rows = load_csv(RES / "closed_loop_2tier_crn.csv")
     pols = ["No-T2(Radix-LRU)", "Blind-PC+PC", "FreqGate-LRU", "Sym-Landlord",
-            "ContigSplit-LRU", "ContigSplit-APL"]
+            "ContigSplit-Serial", "ContigSplit-LRU", "ContigSplit-APL"]
     short = {"No-T2(Radix-LRU)": "No-T2", "Blind-PC+PC": "Blind-PC+PC", "FreqGate-LRU": "FreqGate",
-             "Sym-Landlord": "Sym-Landlord", "ContigSplit-LRU": "ContigSplit-LRU",
-             "ContigSplit-APL": "ContigSplit-APL"}
+             "Sym-Landlord": "Sym-Landlord", "ContigSplit-Serial": "CS-LRU (Serial)",
+             "ContigSplit-LRU": "ContigSplit-LRU", "ContigSplit-APL": "ContigSplit-APL"}
     mk = {"No-T2(Radix-LRU)": "x", "Blind-PC+PC": "s", "FreqGate-LRU": "^",
-          "Sym-Landlord": "D", "ContigSplit-LRU": "o", "ContigSplit-APL": "P"}
+          "Sym-Landlord": "D", "ContigSplit-Serial": "v",
+          "ContigSplit-LRU": "o", "ContigSplit-APL": "P"}
 
     fig, (ax1, ax2, ax3) = plt.subplots(1, 3, figsize=(7.5, 2.55), dpi=300)
 
     # (a) Homog-LongAgent P99 TTFT
     for p in pols:
         sub = [r for r in rows if r["workload"] == "Homog-LongAgent" and r["policy"] == p]
+        col = "#1f77b4" if p == "ContigSplit-Serial" else C[p]
+        ls = "--" if p == "ContigSplit-Serial" else "-"
         ax1.plot([float(r["rate"]) for r in sub], [float(r["med_p99_s"]) for r in sub],
-                 marker=mk[p], color=C[p], lw=1.5, ms=4, label=short[p])
+                 marker=mk[p], color=col, ls=ls, lw=1.4, ms=3.6, label=short[p])
     ax1.axhline(5.0, color="black", lw=0.9, ls="--", alpha=0.6)
     ax1.text(0.84, 3.6, "SLA (5s)", fontsize=6.4, color="black")
     ax1.set_yscale("log")
@@ -359,13 +362,15 @@ def make_fig5():
     # (b) Hetero-Burst P99 TTFT
     for p in pols:
         sub = [r for r in rows if r["workload"] == "Hetero-Burst" and r["policy"] == p]
+        col = "#1f77b4" if p == "ContigSplit-Serial" else C[p]
+        ls = "--" if p == "ContigSplit-Serial" else "-"
         ax2.plot([float(r["rate"]) for r in sub], [float(r["med_p99_s"]) for r in sub],
-                 marker=mk[p], color=C[p], lw=1.5, ms=4, label=short[p])
+                 marker=mk[p], color=col, ls=ls, lw=1.4, ms=3.6, label=short[p])
     ax2.axhline(5.0, color="black", lw=0.9, ls="--", alpha=0.6)
     ax2.set_yscale("log")
     ax2.set_xlabel(r"Base Session Rate $\lambda_{\mathrm{session}}$ (/s)")
     ax2.set_title("(b) Hetero. Agent Burst")
-    ax2.legend(loc="lower right", fontsize=6.0, frameon=True, framealpha=0.9)
+    ax2.legend(loc="lower right", fontsize=5.6, frameon=True, framealpha=0.92)
 
     # (c) SSD Writes (K blocks) under Hetero-Burst across rates
     for p in ["Blind-PC+PC", "Sym-Landlord", "FreqGate-LRU", "ContigSplit-LRU", "ContigSplit-APL"]:

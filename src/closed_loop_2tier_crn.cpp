@@ -186,15 +186,16 @@ struct SimCache {
     }
 };
 
-enum class CPol { NO_T2, BLIND_PC_PC, FREQ_LRU, SYM_LL, CONTIG_LRU, CONTIG_APL };
+enum class CPol { NO_T2, BLIND_PC_PC, FREQ_LRU, SYM_LL, CONTIG_LRU_SERIAL, CONTIG_LRU, CONTIG_APL };
 std::string cpname(CPol p) {
     switch (p) {
-        case CPol::NO_T2:       return "No-T2(Radix-LRU)";
-        case CPol::BLIND_PC_PC: return "Blind-PC+PC";
-        case CPol::FREQ_LRU:    return "FreqGate-LRU";
-        case CPol::SYM_LL:      return "Sym-Landlord";
-        case CPol::CONTIG_LRU:  return "ContigSplit-LRU";
-        case CPol::CONTIG_APL:  return "ContigSplit-APL";
+        case CPol::NO_T2:             return "No-T2(Radix-LRU)";
+        case CPol::BLIND_PC_PC:       return "Blind-PC+PC";
+        case CPol::FREQ_LRU:          return "FreqGate-LRU";
+        case CPol::SYM_LL:            return "Sym-Landlord";
+        case CPol::CONTIG_LRU_SERIAL: return "ContigSplit-Serial";
+        case CPol::CONTIG_LRU:        return "ContigSplit-LRU";
+        case CPol::CONTIG_APL:        return "ContigSplit-APL";
     }
     return "?";
 }
@@ -210,10 +211,10 @@ SimOut run_closed_loop(const PreGenTrace& tr, CPol pol) {
     const double U = 3.0e-5;
     const double SLA_THRESH = 5.0;
 
-    bool pc1 = (pol == CPol::NO_T2 || pol == CPol::BLIND_PC_PC || pol == CPol::CONTIG_LRU || pol == CPol::CONTIG_APL);
+    bool pc1 = (pol == CPol::NO_T2 || pol == CPol::BLIND_PC_PC || pol == CPol::CONTIG_LRU_SERIAL || pol == CPol::CONTIG_LRU || pol == CPol::CONTIG_APL);
     bool pc2 = (pol == CPol::BLIND_PC_PC);
-    bool contig_t2 = (pol == CPol::CONTIG_LRU || pol == CPol::CONTIG_APL);
-    bool lru1 = (pol == CPol::NO_T2 || pol == CPol::BLIND_PC_PC || pol == CPol::FREQ_LRU || pol == CPol::CONTIG_LRU);
+    bool contig_t2 = (pol == CPol::CONTIG_LRU_SERIAL || pol == CPol::CONTIG_LRU || pol == CPol::CONTIG_APL);
+    bool lru1 = (pol == CPol::NO_T2 || pol == CPol::BLIND_PC_PC || pol == CPol::FREQ_LRU || pol == CPol::CONTIG_LRU_SERIAL || pol == CPol::CONTIG_LRU);
     bool lru2 = lru1;
 
     SimCache t1(C1, lru1, pc1), t2(C2, lru2, pc2);
@@ -339,7 +340,7 @@ SimOut run_closed_loop(const PreGenTrace& tr, CPol pol) {
 
         // 3. Compute exact completion time on GPU + Shared NVMe channel
         double t_done = t_now;
-        if (pol == CPol::BLIND_PC_PC) {
+        if (pol == CPol::BLIND_PC_PC || pol == CPol::CONTIG_LRU_SERIAL) {
             double t_io_end = t_now;
             if (io_seg > 0.0) {
                 t_io_end = std::max(t_now, nvme_free) + io_seg * U;
@@ -427,7 +428,7 @@ SimOut run_closed_loop(const PreGenTrace& tr, CPol pol) {
                             double c = A + B * e.depth;
                             bool admit = true;
                             if (pol == CPol::FREQ_LRU) admit = (e.hits >= 1);
-                            else if (pol == CPol::CONTIG_LRU) admit = (c > tau_r + tau_w);
+                            else if (pol == CPol::CONTIG_LRU || pol == CPol::CONTIG_LRU_SERIAL) admit = (c > tau_r + tau_w);
                             else if (pol == CPol::CONTIG_APL) {
                                 double pe = (e.hits >= 1 || e.unv == 0) ? std::max(0.5, p_ver) : std::max(0.05, p_new);
                                 admit = (c > tau_r) && (pe * (c - tau_r) > tau_w);
@@ -522,7 +523,7 @@ SimOut run_closed_loop(const PreGenTrace& tr, CPol pol) {
 int main() {
     std::vector<CPol> pols = {
         CPol::NO_T2, CPol::BLIND_PC_PC, CPol::FREQ_LRU,
-        CPol::SYM_LL, CPol::CONTIG_LRU, CPol::CONTIG_APL
+        CPol::SYM_LL, CPol::CONTIG_LRU_SERIAL, CPol::CONTIG_LRU, CPol::CONTIG_APL
     };
     const int N_SEEDS = 20;
 

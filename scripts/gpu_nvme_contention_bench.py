@@ -242,18 +242,24 @@ def main():
                     except Exception as ex:
                         io_res["err"] = ex
 
+                compute_stream = torch.cuda.current_stream(device)
+                ev_g0 = torch.cuda.Event(enable_timing=True)
+                ev_g1 = torch.cuda.Event(enable_timing=True)
                 t_wall0 = time.perf_counter()
                 th_io = None
                 if n_deep > 0:
                     th_io = threading.Thread(target=io_worker)
                     th_io.start()
 
-                t_g0 = time.perf_counter()
                 sh_cache = None
                 if d_star > 0:
+                    ev_g0.record(compute_stream)
                     sh_cache = run_batched_prefill(model, full_embeds_gpu, d_star, chunk=1024)
-                    torch.cuda.synchronize()
-                gpu_ms = (time.perf_counter() - t_g0) * 1000.0
+                    ev_g1.record(compute_stream)
+                    ev_g1.synchronize()
+                    gpu_ms = float(ev_g0.elapsed_time(ev_g1))
+                else:
+                    gpu_ms = 0.0
 
                 if th_io is not None:
                     th_io.join()
@@ -283,17 +289,17 @@ def main():
                 torch.cuda.synchronize()
                 wall_ms = (time.perf_counter() - t_wall0) * 1000.0
 
-                if tr == 0:
-                    logits_out = torch.nn.functional.linear(h_out.cpu().float(), lm_w.cpu().float())
-                    for bi in range(B_CONC):
-                        ok = bool(logits_out[bi].argmax(-1).item() == logits_ref[bi].argmax(-1).item())
-                        cs = float(
-                            torch.nn.functional.cosine_similarity(
-                                logits_out[bi].flatten(), logits_ref[bi].flatten(), dim=0
-                            ).item()
-                        )
-                        top1_all = top1_all and ok
-                        min_cos = min(min_cos, cs)
+                # Check all 4 sessions' next-token top-1 agreement on every trial
+                logits_out = torch.nn.functional.linear(h_out.cpu().float(), lm_w.cpu().float())
+                for bi in range(B_CONC):
+                    ok = bool(logits_out[bi].argmax(-1).item() == logits_ref[bi].argmax(-1).item())
+                    cs = float(
+                        torch.nn.functional.cosine_similarity(
+                            logits_out[bi].flatten(), logits_ref[bi].flatten(), dim=0
+                        ).item()
+                    )
+                    top1_all = top1_all and ok
+                    min_cos = min(min_cos, cs)
 
                 wall_list.append(wall_ms)
                 gpu_list.append(gpu_ms)
