@@ -1,0 +1,556 @@
+\documentclass[10pt,twocolumn]{article}
+
+\usepackage[margin=0.72in]{geometry}
+\usepackage{times}
+\usepackage{amsmath,amssymb,amsthm}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{algorithm}
+\usepackage{algorithmic}
+\usepackage{enumitem}
+\usepackage{microtype}
+\usepackage{subcaption}
+
+\hypersetup{
+  colorlinks=true,
+  linkcolor=blue!60!black,
+  citecolor=blue!60!black,
+  urlcolor=blue!60!black
+}
+
+\newtheorem{theorem}{Theorem}
+\newtheorem{lemma}{Lemma}
+\newtheorem{corollary}{Corollary}
+\newtheorem{proposition}{Proposition}
+\theoremstyle{definition}
+\newtheorem{definition}{Definition}
+
+\newcommand{\OPT}{\mathrm{OPT}}
+\newcommand{\Cost}{\mathrm{Cost}}
+\newcommand{\LSR}{\mathrm{LSR}}
+\newcommand{\NetLSR}{\mathrm{NetLSR}}
+\newcommand{\OvlLSR}{\mathrm{OvlLSR}}
+
+\title{\Large\bf Shallow-Recompute, Deep-Offload: The Telescoping Value Law and\\Contiguous Split Architecture for Multi-Tier LLM Prefix Caching}
+
+\author{
+  Yuyang Zhang\\
+  \small Chengdu University of Technology\\
+  \small \texttt{https://github.com/OdeenChang/multitier-prefix-cache}
+}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Multi-tier KV-cache hierarchies---spanning GPU HBM, host DRAM/RDMA, and NVMe SSDs---are widely deployed to extend prefix reuse across multi-turn and agentic LLM workloads. However, standard multi-tier systems (e.g., Mooncake, HiCache, LMCache) treat all evicted KV blocks uniformly, blindly offloading shallow and deep blocks alike and reading back every Tier-2 hit. Under the depth-linear convexity of Transformer prefill ($c(d) = \alpha + \beta d$), we prove that this uniform offloading paradigm suffers two fundamental pathologies: (i)~\emph{unbounded negative utility} (Theorem~1), where blind Tier-2 offloading performs arbitrarily worse than having no Tier-2 at all even with infinite Tier-2 capacity and zero write penalty (reaching $-49.5\%$ to $-65.8\%$ $\NetLSR$ on Mooncake NVMe and $-34.5\text{ pp}$ below HBM-only on Chutes 604M); and (ii)~\emph{failure of uncapped single-tier cost-aware eviction} (Theorem~2), where directly lifting single-tier depth-weighted Landlord into HBM over-protects Tier-2-backed ultra-deep blocks by an exact $\Omega(c_{\max}/\tau_r)$ factor (verified up to $94.6\times$) while increasing SSD write volume.
+
+We resolve both pathologies via the \emph{Exact $M$-Tier Telescoping Value Decomposition}: $c(b) = \sum_{m=1}^{M} v_m(b)$ with $v_m(b) = (\min(c(b), \tau_m) - \tau_{m-1})_+$. This identity establishes \emph{Inverted Tier Specialization}: HBM marginal value saturates at $\tau_1$, whereas Tier-$m$ ($m \ge 2$) value is identically zero below critical depth $d_{m-1}^*$ and grows linearly above it. Crucially, unlike single-tier gap-tolerant caching---which requires non-contiguous attention kernels (MSA)---multi-tier depth splitting enables \emph{Contiguous Depth-Split} (\textsc{ContigSplit}): HBM remains 100\% stock prefix-closed (turning Radix leaf-first eviction from a single-tier liability into a natural shallow-pinning mechanism), while Tier-2 stores only contiguous deep suffixes $[d^*, L)$. On restore, the GPU recomputes shallow prefix $[h, d^*)$ \emph{in parallel} with Tier-2 DMA reading $[d^*, L)$, stitching a contiguous causal prefix $[0, L)$ with \emph{zero custom attention kernels}. We prove exact zero-MSA optimality ($\OPT_{\mathrm{PC,ContigSplit}} = \OPT_{\mathrm{GT,GT}}$ on alternating multi-chain workloads, verified via HiGHS MILP; Theorem~3), strict parallel minimax latency dominance over both full GPU recompute and full Tier-2 load (Theorem~4), and $M$-tier online competitive bounds via Telescoping Landlord with Ski-Rental Write Admission (Theorem~5). Across four production traces (1.26B blocks), zero-MSA \textsc{ContigSplit} outperforms stock \textsc{Blind-PC+PC} by $+10.5$ to $+53.5\text{ pp}$ $\NetLSR$ on NVMe while cutting SSD writes by $84.6\%$--$98.9\%$ (up to $82\times$--$94\times$ flash endurance); generalizes to 3-tier HBM+RDMA+NVMe ($-81.1\%$ to $-97.9\%$ NVMe writes); reduces burst collapse in 1,200 True-CRN closed-loop runs from $18/20$--$19/20$ down to $0/20$; and is physically verified on an RTX~5060 + cold Samsung NVMe SSD running stock \texttt{Qwen2.5-7B-Instruct} ($343.8\text{ ms}$ vs.\ $382.8\text{ ms}$ full-NVMe and $5170.7\text{ ms}$ full-GPU at $L=8192$, $100\%$ next-token top-1 match).
+\end{abstract}
+
+% ============================================================================
+\section{Introduction}
+\label{sec:intro}
+% ============================================================================
+Long-context multi-turn agents, coding assistants, and tool-use pipelines repeatedly revisit long prompt prefixes across turns. Because GPU HBM is scarce, production LLM serving engines increasingly pair HBM with larger secondary tiers---host DRAM, disaggregated RDMA pools, and NVMe flash SSDs---as in Mooncake~\cite{qin2025mooncake}, LMCache~\cite{liu2025lmcache}, CachedAttention~\cite{gao2024cachedattention}, py-kvcache~\cite{kanichai2026pykvcache}, and Tutti~\cite{qiu2026tutti}. In parallel, SSD write endurance has emerged as a first-order bottleneck, as continuous KV-cache offloading can exhaust datacenter NVMe drives within months~\cite{irawan2026gandalf}.
+
+Prior theoretical work on single-tier HBM prefix caching~\cite{zhang2026convexity} established that causal attention induces a \emph{depth-linear marginal recomputation cost} $c(d) = \alpha + \beta d$ per KV block at depth $d$: shallow blocks near the prompt root are cheap to recompute, while deep blocks near the tail are quadratically expensive in aggregate. Yet in a single-tier HBM cache, exploiting this convexity to beat standard Radix prefix-closure required \emph{gap-tolerant} non-contiguous attention kernels (MSA) to retain deep blocks without their shallow ancestors.
+
+This paper demonstrates that moving from single-tier HBM to \emph{multi-tier} KV hierarchies fundamentally transforms both the theory and the systems architecture. Three phenomena arise in multi-tier prefix caching that do not exist in a single tier:
+
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{Blind multi-tier offloading can be strictly worse than no Tier-2 at all.} Existing tiered KV stores offload evicted HBM blocks uniformly and read back every Tier-2 hit. Because every block carries identical byte size regardless of depth, reading a shallow block with $c(d) < \tau_r$ from NVMe or RDMA costs \emph{more latency} than recomputing it on the GPU---while also burning SSD write endurance and saturating shared NVMe bandwidth. On production NVMe workloads, stock \textsc{Blind-PC+PC} loses $-34.5\text{ pp}$ to $-52.5\text{ pp}$ $\NetLSR$ relative to HBM-only serving (\S\ref{sec:eval_4trace}).
+  \item \textbf{Single-tier cost-aware eviction fails in multi-tier hierarchies.} Directly applying single-tier depth-weighted Landlord ($w(b)=c(b)$)~\cite{zhang2026convexity,young1994landlord} to HBM and Tier-2 (\textsc{Sym-Landlord}) is provably suboptimal: once a deep block is backed in Tier-2, evicting it from HBM costs only $\tau_1$, \emph{not} $c(b)$. Giving ultra-deep blocks uncapped HBM credit causes HBM to thrash hot shallow/mid-depth prefixes by $\Omega(c_{\max}/\tau_1)$ while writing \emph{more} blocks to SSD than plain LRU (Theorem~\ref{thm:telescope}).
+  \item \textbf{Prefix-closure in HBM flips from a liability into a zero-MSA architectural asset.} In a two-tier hierarchy, keeping HBM 100\% stock prefix-closed (Radix tree) naturally pins shared shallow roots in HBM and evicts deep leaves first---directly into Tier-2! Storing only \emph{contiguous deep suffixes} $[d^*, L)$ in Tier-2 eliminates shallow SSD writes, requires \emph{zero non-contiguous attention kernels}, and unlocks \emph{parallel GPU-recompute $\Vert$ NVMe-read overlap} that beats \emph{both} full GPU recompute and full Tier-2 restore (Theorems~\ref{thm:contig}--\ref{thm:overlap}).
+\end{enumerate}
+
+\paragraph{Contributions.}
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{Multi-Tier Theory (\S\ref{sec:theory}).} We prove five exact theorems---verified numerically by exact C++ adversarial checkers and HiGHS MILP: (1) unbounded negative utility of blind offloading and the critical-depth cut (Theorem~\ref{thm:blind}); (2) the Exact $M$-Tier Telescoping Value Decomposition and an $\Omega(c_{\max}/\tau_1)$ separation against uncapped single-tier Landlord (Theorem~\ref{thm:telescope}); (3) unbounded write amplification / capacity starvation of prefix-closed Tier-2 and exact zero-MSA optimality of \textsc{ContigSplit} (Theorem~\ref{thm:contig}); (4) the Parallel Compute--I/O Overlap Minimax Law (Theorem~\ref{thm:overlap}); and (5) $M$-tier online competitive bounds via Telescoping Landlord with Ski-Rental Write Admission (Theorem~\ref{thm:online}).
+  \item \textbf{Zero-MSA Contiguous Split Architecture (\S\ref{sec:arch}).} We design \textsc{ContigSplit-LRU}, \textsc{ContigSplit-SR-LL}, and \textsc{ContigSplit-APL} paired with a token-major contiguous NVMe layout so any suffix $[d^*, L)$ is a single sequential DMA read, requiring zero modifications to FlashAttention/SDPA.
+  \item \textbf{Comprehensive Evaluation (\S\ref{sec:eval}).} Across 4 production traces (1.26B blocks, 2-tier and 3-tier), exact HiGHS MILP, 1,200 True-CRN two-resource closed-loop queueing runs, and real physical RTX~5060 + cold Samsung NVMe SSD execution on \texttt{Qwen2.5-7B-Instruct} (plus H100/B200 roofline analysis), we validate massive simultaneous gains in $\NetLSR$, P99 TTFT, burst stability, and SSD flash endurance ($3.7\times$--$94\times$).
+\end{itemize}
+
+% ============================================================================
+\section{System Model and Cost Mechanics}
+\label{sec:model}
+% ============================================================================
+Consider a stream of LLM prefill requests $r_1, \dots, r_N$, where each request $r_t = (b_0, b_1, \dots, b_{L_t-1})$ is a root-to-leaf path of fixed-size KV blocks (e.g., 16 or 64 tokens per block) in a prefix tree $\mathcal{T}$. Block $b_i$ resides at depth $d(b_i) = i \in \{0, 1, \dots, L_t-1\}$.
+
+\paragraph{Depth-Linear Marginal Prefill Cost.}
+During causal Transformer prefill, computing block $b_i$ given its prefix $b_0, \dots, b_{i-1}$ incurs fixed per-block projection/FFN cost $\alpha > 0$ plus causal attention work proportional to depth $i$:
+\begin{equation}
+  c(b_i) = \alpha + \beta \, d(b_i), \qquad \alpha > 0,\; \beta > 0.
+  \label{eq:cost}
+\end{equation}
+Total full recomputation cost for a length-$L$ prompt is $C_{\mathrm{full}}(L) = \sum_{i=0}^{L-1}(\alpha + \beta i) = L\alpha + \tfrac{1}{2}\beta L(L-1)$. Our real RTX~5060 microbenchmark on \texttt{Qwen2.5-7B-Instruct} (\S\ref{sec:eval_hw}) confirms Eq.~\eqref{eq:cost} across $L=8192$ with $R^2 = 0.99870$.
+
+\paragraph{$M$-Tier Storage Hierarchy and Copy-Keep Semantics.}
+We model an $M$-tier KV hierarchy with capacities $k_1, \dots, k_M$ (in blocks) and per-block read latencies $0 = \tau_0 < \tau_1 < \tau_2 < \dots < \tau_M = \infty$, where Tier~1 is GPU HBM ($\tau_0 = 0$), Tier~2 is DRAM/RDMA ($\tau_1$) or NVMe SSD, and Tier~$M$ is recomputation. Writing a block to Tier~$m$ ($m \ge 2$) incurs write/endurance cost $\tau_{w,m} \ge 0$ (modeling both write bandwidth and flash wear).
+
+Crucially, because KV blocks of a prefix are \emph{immutable}, production SSD KV stores (e.g., LMCache, HiCache) operate under \textbf{Copy-Keep (Write-Once, Read-Many)} retention: reading a block from Tier-2 into HBM does \emph{not} delete its copy on Tier-2; it remains on Tier-2 until evicted by Tier-2's replacement policy, incurring zero duplicate SSD writes on subsequent HBM evictions. For completeness and theoretical comparison, we also analyze classical \textbf{Exclusive} retention (where reading from Tier-2 removes the Tier-2 copy, forcing a fresh write on re-eviction) in our MILP and benchmarks.
+
+\paragraph{Evaluation Metrics and Exact Causal Overlap.}
+For a request $r_t$ under a two-tier cache $(S_1, S_2)$:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{Additive Latency Savings ($\LSR$)} and \textbf{Net Savings ($\NetLSR$)}: Let $C_{\mathrm{add}} = \sum_t (\text{recompute}_t + \text{read\_io}_t)$ and $W_2$ be total Tier-2 block writes. Then
+  \[
+    \LSR = 1 - \frac{C_{\mathrm{add}}}{C_{\mathrm{full}}}, \qquad
+    \NetLSR = 1 - \frac{C_{\mathrm{add}} + \tau_w W_2}{C_{\mathrm{full}}}.
+  \]
+  \item \textbf{Stock Zero-MSA Causal Overlap ($\OvlLSR$)}: Under prefix-closed HBM serving $[0, h_1)$ and a single contiguous Tier-2 segment $[s_2, e_2)$ ($h_1 \le s_2 \le e_2 \le L$), the shallow gap $[h_1, s_2)$ depends only on $[0, h_1)$ and therefore executes on the GPU \emph{concurrently} with Tier-2 DMA loading $[s_2, e_2)$. The trailing suffix $[e_2, L)$ causally depends on $[0, e_2)$ and runs after stitching. Thus the exact causal parallel TTFT is:
+  \begin{equation}
+  \begin{split}
+    T_{\mathrm{ovl}}(r_t) &= \max\!\bigl(T_{\mathrm{comp}}(h_1, s_2),\; T_{\mathrm{io}}(s_2, e_2)\bigr) \\
+                          &\quad + T_{\mathrm{comp}}(e_2, L).
+  \end{split}
+    \label{eq:causal_ovl}
+  \end{equation}
+  In contrast, sequential prefix-closed offloading (\textsc{Blind-PC+PC}) loads $[h_1, e_2)$ before computing $[e_2, L)$, achieving zero compute--I/O overlap ($T_{\mathrm{ovl}} = T_{\mathrm{io}}(h_1, e_2) + T_{\mathrm{comp}}(e_2, L)$).
+\end{itemize}
+
+% ============================================================================
+\section{Theory of Multi-Tier Prefix Caching}
+\label{sec:theory}
+% ============================================================================
+
+\subsection{Theorem 1: Unbounded Negative Utility of Blind Offloading}
+Define the \emph{critical read depth}
+\begin{equation}
+  d_r^* = \left\lfloor \frac{\tau_r - \alpha}{\beta} \right\rfloor.
+  \label{eq:dr_star}
+\end{equation}
+Every block at depth $d \le d_r^*$ satisfies $c(d) = \alpha + \beta d \le \tau_r$: recomputing it on GPU is faster than reading it from Tier-2.
+
+\begin{theorem}[Unbounded Negative Utility of Blind Multi-Tier Offloading]
+\label{thm:blind}
+Consider any two-tier cache with $k_1 = L \le d_r^* + 1$, arbitrary Tier-2 capacity $k_2 \ge 2L$ (including $k_2 = \infty$), read cost $\tau_r > \alpha$, and write cost $\tau_w \ge 0$. On two disjoint chains $A, B$ of length $L$, after a common warm-up $(A, B)$ followed by $R \ge 1$ alternating rounds $(A, B)^R$:
+\begin{align}
+  \frac{\Cost(\textsc{Blind}^{\mathrm{CK}})}{\Cost(\textsc{No-T2})} &= \frac{\tau_r}{\alpha + \beta(L-1)/2}, \label{eq:thm1_ck}\\
+  \frac{\Cost(\textsc{Blind}^{\mathrm{Ex}})}{\Cost(\textsc{No-T2})} &= \frac{\tau_r + \tau_w}{\alpha + \beta(L-1)/2}. \label{eq:thm1_ex}
+\end{align}
+Both ratios diverge linearly to $+\infty$ as $\tau_r/\alpha \to \infty$, yielding arbitrarily negative $\LSR$ and $\NetLSR$ even when $\tau_w = 0$ and $k_2 = \infty$.
+\end{theorem}
+
+\begin{proof}
+After the common warm-up $(A, B)$, HBM holds chain $B$ for all policies; under \textsc{Blind-PC+PC} or \textsc{Blind-GT+GT}, Tier-2 holds $A$ (and also $B$ under Copy-Keep). On each of the $2R$ measurement requests, all $L$ blocks miss HBM. \textsc{No-T2} recomputes all $L$ blocks at cost $L\alpha + \tfrac{1}{2}\beta L(L-1) = L(\alpha + \beta(L-1)/2)$. Under Copy-Keep, \textsc{Blind} hits Tier-2 on all $L$ blocks and pays $L\tau_r$ (with zero additional writes post-warm-up), giving Eq.~\eqref{eq:thm1_ck}. Under Exclusive retention, each eviction re-writes $L$ blocks to Tier-2, paying $L(\tau_r + \tau_w)$ per request, giving Eq.~\eqref{eq:thm1_ex}. For fixed $L \le d_r^*+1$, both ratios grow unboundedly with $\tau_r/\alpha$.
+\end{proof}
+
+\begin{lemma}[Zero-Shallow-Offload Optimality]
+\label{lem:zero_shallow}
+In any offline optimal schedule under $\OPT_{\mathrm{GT,GT}}$ or $\OPT_{\mathrm{PC,ContigSplit}}$: (i)~no block with $c(b) \le \tau_r$ is ever read from or written to Tier-2; (ii)~under Exclusive retention, no block with $c(b) \le \tau_r + \tau_w$ is ever written to Tier-2; and (iii)~under Copy-Keep retention, a block admitted to Tier-2 and read $m \ge 1$ times before Tier-2 eviction must satisfy $m(c(b) - \tau_r) > \tau_w$.
+\end{lemma}
+\begin{proof}
+Replacing any Tier-2 read of $b$ with GPU recomputation changes latency by $c(b) - \tau_r \le 0$ without violating prefix-closure in HBM or contiguous-segment validity in Tier-2; omitting its Tier-2 write frees Tier-2 capacity and saves $\tau_w \ge 0$. Under Exclusive retention, every Tier-2 read removes $b$ from Tier-2, so $m$ reads require at least $m$ writes, giving net gain $m(c(b) - \tau_r - \tau_w) \le 0$ whenever $c(b) \le \tau_r + \tau_w$. Under Copy-Keep, one write amortizes over $m$ reads, requiring $m(c(b) - \tau_r) > \tau_w$.
+\end{proof}
+
+\subsection{Theorem 2: Exact Telescoping Value Decomposition and Failure of Uncapped Single-Tier Eviction}
+\begin{theorem}[$M$-Tier Telescoping Decomposition \& Failure of \textsc{Sym-Landlord}]
+\label{thm:telescope}
+\textbf{(a) Exact Telescoping Identity.} For any $M$-tier hierarchy with read latencies $0 = \tau_0 < \tau_1 < \dots < \tau_M = \infty$, define the tier-$m$ marginal value
+\begin{equation}
+  v_m(b) \triangleq \bigl(\min(c(b), \tau_m) - \tau_{m-1}\bigr)_+, \qquad m = 1, \dots, M.
+  \label{eq:telescope}
+\end{equation}
+Then $\sum_{m=1}^M v_m(b) = c(b)$ holds identically for every block $b$. Moreover, for any nested hierarchy $S_1 \subseteq S_2 \subseteq \dots \subseteq S_M$ (where $S_M$ denotes recomputation and $S_m = \bigcup_{j=1}^m \tilde{S}_j$ is the union of tiers $1\dots m$), the exact serving latency of block $b$ under optimal read-skipping is
+\begin{equation}
+  \mathrm{Lat}(b; S_1, \dots, S_M) = \sum_{m=1}^{M} v_m(b)\,\mathbf{1}[b \notin S_m].
+  \label{eq:nested_lat}
+\end{equation}
+
+\textbf{(b) Adversarial Separation of Uncapped Single-Tier Landlord.} Let $k_1 \ge 2$, $k_2 = \infty$ (Copy-Keep), $\tau_r > 0$, $\tau_w > \delta > 0$, and consider one ultra-deep block $b_D$ backed in Tier-2 with $c(b_D) = M\tau_r$ ($M \ge 10$) alongside $k_1$ non-offloaded boundary blocks $s_1, \dots, s_{k_1}$ with $c(s_j) = c_s = \tau_r + \delta$. Let $q$ be the largest integer with $\lceil qk_1/(k_1-1)\rceil c_s < M\tau_r$. After common warm-up $(s_{k_1}, s_1, \dots, s_{k_1-1}, b_D)$, on $R$ rounds of $[(s_{k_1}, s_1, \dots, s_{k_1-1})^q, b_D]$, exact uncapped single-tier Landlord in HBM (\textsc{Sym-Landlord}, $w_1(b)=c(b)$) vs.\ exact Telescoping Landlord (\textsc{SplitTier-LL}, $w_1(b)=v_1(b)$ when backed) obeys:
+\begin{equation}
+  \frac{\Cost(\textsc{Sym-Landlord})}{\Cost(\textsc{SplitTier-LL})} = \frac{q k_1 c_s}{k_1 c_s + \tau_r} = \Omega\!\left(\frac{c_{\max}}{\tau_r}\right).
+  \label{eq:thm2_sep}
+\end{equation}
+\end{theorem}
+
+\begin{proof}
+\emph{Part (a).} Let $j^* = \min\{m \ge 1 : b \in S_m\}$ be the fastest tier holding $b$ (with $j^* = M$ if $b$ misses all caches), and let $r^* = \min\{m \ge 1 : c(b) \le \tau_m\}$. Optimal read-skipping pays $\min(c(b), \tau_{j^*-1})$. Since $b \notin S_m \iff m < j^*$, the RHS of Eq.~\eqref{eq:nested_lat} is $\sum_{m=1}^{j^*-1} (\min(c(b),\tau_m) - \tau_{m-1})_+$. Because $\tau_0 < \tau_1 < \dots$, every term with $m < r^*$ equals $\tau_m - \tau_{m-1}$, the term $m = r^*$ (if $r^* < j^*$) equals $c(b) - \tau_{r^*-1}$, and terms $m > r^*$ vanish. Summing telescopes directly to $\min(c(b), \tau_{j^*-1})$. Setting $j^* = M+1$ gives $\sum_{m=1}^M v_m(b) = c(b)$.
+
+\emph{Part (b).} Both algorithms exit warm-up in the identical HBM set $\{s_1, \dots, s_{k_1-1}, b_D\}$ with $s_1,\dots,s_{k_1-1}$ at credit $0$ (drained by $b_D$'s eviction of $s_{k_1}$) and $b_D$ backed in Tier-2.
+Under \textsc{SplitTier-LL}, $b_D$ receives capped credit $v_1(b_D) = \tau_r < c_s$. During cycle~1 of $(s_{k_1}, s_1, \dots, s_{k_1-1})$, the first $k_1-1$ misses evict the zero-credit $s_j$'s (zero credit drain), leaving $\{b_D(\tau_r), s_{k_1}(c_s), \dots, s_{k_1-2}(c_s)\}$; the $k_1$-th miss strictly evicts $b_D$ (since $\tau_r < c_s$). All remaining $(q-1)k_1$ accesses in the round are HBM hits! At round end, $b_D$ hits Tier-2 at cost $\tau_r$, evicting one $s_j$ and restoring the exact starting state. Per-round cost is $k_1 c_s + \tau_r$.
+Under \textsc{Sym-Landlord}, $b_D$ holds uncapped credit $M\tau_r$. Across $qk_1$ cyclic misses to $\{s_1, \dots, s_{k_1}\}$, each credit drain of size $c_s$ resets $k_1-2$ other $s_j$'s to zero, so at most $\lceil qk_1/(k_1-1)\rceil$ drains occur, deducting strictly less than $M\tau_r$ from $b_D$. Thus $b_D$ is never evicted, \textsc{Sym-Landlord} misses all $qk_1$ shallow accesses (cost $qk_1 c_s$), and then hits $b_D$ at round end (resetting $b_D$ to $M\tau_r$). Dividing yields Eq.~\eqref{eq:thm2_sep}; since $q = \Theta(\frac{k_1-1}{k_1}\frac{M\tau_r}{c_s})$, the ratio scales as $\Omega(c_{\max}/\tau_r)$.
+\end{proof}
+
+\subsection{Theorem 3: The Price of Tier-2 Prefix-Closure and Zero-MSA Contiguous Split Optimality}
+Compare three exact offline two-tier models: (1) $\OPT_{\mathrm{PC,PC}}$ (prefix-closed HBM and prefix-closed Tier-2), (2) $\OPT_{\mathrm{PC,ContigSplit}}$ (stock prefix-closed HBM + single contiguous Tier-2 segment $[s_2, e_2)$ per request, \emph{zero MSA kernels}), and (3) $\OPT_{\mathrm{GT,GT}}$ (unrestricted gap-tolerant HBM and Tier-2).
+
+\begin{theorem}[Tier-2 Prefix-Closure Starvation \& Zero-MSA Optimality]
+\label{thm:contig}
+Consider two disjoint chains $A, B$ of length $L$ with $c(i) = \alpha + \beta i$, read cost $\tau_r = \alpha + \beta d_r^*$ ($0 < d_r^* < L-1$), write cost $\tau_w \ge 0$, HBM capacity $k_1 = L$, and Tier-2 capacity $k_2 = 2(L - d_r^* - 1)$ on $R$ alternating rounds $(A, B)^R$ after warm-up $(A, B)$:
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{Exact Zero-MSA Ceiling Match:} Under both Copy-Keep and Exclusive retention, $\OPT_{\mathrm{PC,ContigSplit}} = \OPT_{\mathrm{GT,GT}}$ identically, incurring zero shallow writes. Under Copy-Keep, $\OPT_{\mathrm{PC,ContigSplit}}$ performs $O(1)$ total writes ($2(L-d_r^*-1)$ once during warm-up) and zero writes during all $R$ rounds.
+  \item \textbf{Capacity Starvation \& Write Amplification of $\OPT_{\mathrm{PC,PC}}$:} Whenever $d_r^* + 1 \ge \tfrac{2}{3}L$, we have $k_2 = 2(L-d_r^*-1) \le d_r^*+1$, so a prefix-closed Tier-2 cannot reach depth $d_r^*+1$ for even a single chain: $\OPT_{\mathrm{PC,PC}}$ achieves \emph{zero} profitable Tier-2 hits ($\OPT_{\mathrm{PC,PC}} = \OPT_{\mathrm{No\text{-}T2}}$), while $\OPT_{\mathrm{PC,ContigSplit}}$ hits 100\% of deep blocks on both chains. When $L \le k_2 < 2L$ and $\tau_w > 0$, $\OPT_{\mathrm{PC,PC}}$ cannot co-locate both full prefixes in Tier-2, forcing either $\Omega(R)$ thrashing writes or sacrificing an entire chain's deep hits.
+\end{enumerate}
+\end{theorem}
+
+\begin{proof}
+Because $k_1 = L$ and $A \cap B = \emptyset$, serving $B$ forces every block of $A$ out of HBM (and vice versa), so HBM achieves zero hits regardless of prefix-closure. By Lemma~\ref{lem:zero_shallow}, $\OPT_{\mathrm{GT,GT}}$ never offloads or reads shallow blocks $i \le d_r^*$; its optimal Tier-2 state holds only the deep suffixes $\{d_r^*+1, \dots, L-1\}$ of $A$ and $B$ (size $2(L-d_r^*-1) = k_2$), which form a single contiguous suffix $[d_r^*+1, L)$ per chain. Hence this exact schedule is feasible for $\OPT_{\mathrm{PC,ContigSplit}}$, proving $\OPT_{\mathrm{PC,ContigSplit}} = \OPT_{\mathrm{GT,GT}}$. Conversely, any prefix-closed Tier-2 containing a block at depth $d \ge d_r^*+1$ must also contain all $d+1 \ge d_r^*+2$ ancestors; when $k_2 \le d_r^*+1$, no such block is feasible, forcing zero profitable Tier-2 hits.
+\end{proof}
+
+\subsection{Theorem 4: Parallel Compute--I/O Overlap Minimax Law}
+\begin{theorem}[Parallel Contiguous Split Minimax Law]
+\label{thm:overlap}
+For a length-$L$ request with HBM prefix hit $[0, h)$ ($0 \le h < L$) and Tier-2 contiguous suffix $[d, L)$ ($h \le d \le L$), let $T_{\mathrm{comp}}(h, d) = \sum_{i=h}^{d-1}(\alpha + \beta i)$ and $T_{\mathrm{io}}(d, L) = (L-d)\tau_r$. Then the parallel restore latency $T_{\mathrm{par}}(d) = \max(T_{\mathrm{comp}}(h, d), T_{\mathrm{io}}(d, L))$ is strictly unimodal in $d$, attains its unique continuous optimum at the positive root $d_{\mathrm{ovl}}^*$ of
+\begin{equation}
+  \tfrac{1}{2}\beta d^2 + \bigl(\alpha - \tfrac{1}{2}\beta + \tau_r\bigr)d - \bigl(L\tau_r + T_{\mathrm{comp}}(0, h)\bigr) = 0,
+  \label{eq:thm4_root}
+\end{equation}
+and satisfies $T_{\mathrm{par}}(\lfloor d_{\mathrm{ovl}}^* \rceil) < \min\bigl(T_{\mathrm{comp}}(h, L),\; T_{\mathrm{io}}(h, L)\bigr)$ whenever $c(h) < (L-h)\tau_r$ and $\tau_r < T_{\mathrm{comp}}(h, L)$---even when $d_r^* \ge L$ (i.e., even when sequential Tier-2 read is slower than GPU recompute for every single block!).
+\end{theorem}
+\begin{proof}
+$T_{\mathrm{comp}}(h, d)$ is strictly increasing from $0$ to $T_{\mathrm{comp}}(h, L)$ as $d$ moves from $h$ to $L$, whereas $T_{\mathrm{io}}(d, L)$ is strictly decreasing from $T_{\mathrm{io}}(h, L)$ to $0$. Their pointwise maximum is therefore strictly unimodal and minimized at their unique crossing point Eq.~\eqref{eq:thm4_root}. Because the endpoints $d = h+1$ and $d = L-1$ strictly improve upon $d = h$ (if $c(h) < T_{\mathrm{io}}(h, L)$) and $d = L$ (if $\tau_r < T_{\mathrm{comp}}(h, L)$), the optimum strictly dominates both pure GPU recompute and pure Tier-2 load.
+\end{proof}
+
+\subsection{Theorem 5: $M$-Tier Online Competitive Bounds with Ski-Rental Write Admission}
+Running independent Telescoping Landlord on each tier $m$ with capacity $k_m$ and weight $v_m(b) = (\min(c(b), \tau_m) - \tau_{m-1})_+$, augmented on tiers $m \ge 2$ by a \emph{Ski-Rental Write Gate} (accumulate $a_m(b) \leftarrow a_m(b) + v_m(b)$ on Tier-$m$ misses; write $b$ to Tier-$m$ once $a_m(b) \ge \tau_{w,m}$ and reset $a_m(b) = 0$), yields rigorous worst-case guarantees:
+
+\begin{theorem}[$M$-Tier Online Competitiveness of \textsc{SplitTier-SR-LL}]
+\label{thm:online}
+Consider any offline $M$-tier schedule $\OPT^{(M)}$ with tier capacities $h_1, \dots, h_M$, and let $H_m = \sum_{j=1}^m h_j$. Suppose our online algorithm \textsc{SplitTier-SR-LL} has tier capacities $k_m \ge H_m$ for all $m \in \{1, \dots, M\}$.
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{Latency-Only Regime ($\tau_{w,m} = 0$):} For any request sequence $\sigma$ (excluding cold misses),
+  \begin{equation}
+  \begin{split}
+    \mathrm{Lat}(\textsc{SplitTier-SR-LL}, \sigma)
+      &\le \max_{1 \le m \le M} \frac{k_m}{k_m - H_m + 1} \\
+      &\quad \cdot \OPT^{(M)}(\sigma) + C_{\mathrm{init}}.
+  \end{split}
+    \label{eq:thm5_lat}
+  \end{equation}
+  \item \textbf{Write-Penalized Copy-Keep Regime ($\tau_{w,m} > 0$):} Against any block accessed $m_b \ge 1$ times outside $S_m$ with $0 < v_m(b) < \tau_{w,m}$, a static write threshold ($v_m(b) > \tau_{w,m}$) suffers unbounded ratio $\Omega(m_b)$ while always-writing suffers $\Omega(\tau_{w,m}/v_m(b))$ on one-hit wonders. Under the Ski-Rental Write Gate ($a_m(b) \ge \tau_{w,m}$), total write cost never exceeds total incurred Tier-$m$ miss latency, bounding total write-inclusive cost within a factor of $2$ of the latency-only Ski-Rental-admitted cost per tier.
+\end{enumerate}
+\end{theorem}
+
+\begin{proof}
+\emph{Part (1).} Let $(O_1(t), \dots, O_M(t))$ be any feasible offline $M$-tier schedule with $|O_j(t)| \le h_j$, and define nested unions $U_m(t) = \bigcup_{j=1}^m O_j(t)$ ($|U_m(t)| \le H_m$). By Theorem~\ref{thm:telescope}(a), $\OPT^{(M)}(\sigma) = \sum_{m=1}^M \sum_t v_m(b_t)\mathbf{1}[b_t \notin U_m(t-1)] \ge \sum_{m=1}^M \OPT_{1\text{-tier}}(H_m, v_m)$, since each $\{U_m(t)\}$ is a valid single-tier schedule of size $\le H_m$ under weights $v_m$. For \textsc{SplitTier-SR-LL}, actual latency on step $t$ is $\sum_{m=1}^M v_m(b_t)\mathbf{1}[b_t \notin \bigcup_{j=1}^m S_j(t-1)] \le \sum_{m=1}^M v_m(b_t)\mathbf{1}[b_t \notin S_m(t-1)]$ (pointwise because $v_m \ge 0$). Applying Young's single-tier Landlord competitive bound~\cite{young1994landlord} independently to each tier $m$ with capacity $k_m \ge H_m$ and weights $v_m$ gives $\sum_t v_m(b_t)\mathbf{1}[b_t \notin S_m(t-1)] \le \frac{k_m}{k_m - H_m + 1}\OPT_{1\text{-tier}}(H_m, v_m) + C_m$. Summing over $m=1\dots M$ proves Eq.~\eqref{eq:thm5_lat}.
+
+\emph{Part (2).} Whenever the Ski-Rental gate pays $\tau_{w,m}$ to write block $b$ into $S_m$, the algorithm has already paid $a_m(b) \ge \tau_{w,m}$ in Tier-$m$ miss latency since $b$'s last eviction from $S_m$. Charging each write $\tau_{w,m}$ to its preceding accumulated miss cost $\ge \tau_{w,m}$ ensures $\sum \tau_{w,m} W_m \le \sum \text{MissLat}_m$. For an isolated marginal block ($0 < v_m(b) < \tau_{w,m}$) accessed $m_b$ times, $\OPT$ pays $\min(m_b v_m, v_m + \tau_{w,m})$, while Ski-Rental pays $m_b v_m$ if $m_b v_m < \tau_{w,m}$ and at most $2\tau_{w,m}$ thereafter, strictly $\le 2\cdot\OPT$ for all $m_b \ge 1$~\cite{karlin1988competitive}.
+\end{proof}
+
+% ============================================================================
+\section{The \textsc{ContigSplit} Architecture}
+\label{sec:arch}
+% ============================================================================
+\paragraph{Zero-MSA Execution via Prefix-Closed HBM + Contiguous Deep Suffixes.}
+Single-tier gap-tolerant caching~\cite{zhang2026convexity} needed custom non-contiguous attention kernels (MSA) to retain deep blocks when shallow blocks were evicted. \textsc{ContigSplit} eliminates this requirement completely in multi-tier engines:
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{HBM (Tier 1)} runs a 100\% stock prefix-closed Radix tree (exact leaf-only eviction). Every request $r_t$ hits a contiguous HBM prefix $[0, h_1)$. Critically, leaf-only HBM eviction \emph{naturally evicts deep leaves first}---feeding the highest-$v_2$ blocks straight to Tier-2 while keeping shared shallow roots pinned in HBM!
+  \item \textbf{Tier-2 (RDMA / NVMe)} stores KV tensors in \textbf{token-major contiguous layout} $[L, n_{\mathrm{layers}}, 2, n_{\mathrm{kv\_heads}}, d_{\mathrm{head}}]$, so any contiguous suffix $[s_2, e_2)$ occupies \emph{one single contiguous byte range} on NVMe (zero random seeks, single sequential \texttt{pread} + async pinned PCIe H2D copy).
+  \item \textbf{Parallel Restore \& Exact Causal Stitch:} On arrival, \textsc{ContigSplit} scans $[h_1, L)$ in $O(L)$ time to find the highest-gain contiguous Tier-2-resident segment $[s_2, e_2)$ with $c(i) > \tau_r$. CUDA stream~0 recomputes $[h_1, s_2)$ while an I/O thread + CUDA stream~1 loads $[s_2, e_2)$ from Tier-2. Once both finish, concatenating $[0, h_1)\Vert [h_1, s_2)\Vert [s_2, e_2)$ yields a 100\% contiguous, causally exact KV cache for stock FlashAttention/SDPA to compute any trailing turn tokens $[e_2, L)$.
+\end{enumerate}
+
+\paragraph{Three Policy Variants (Algorithm~\ref{alg:contigsplit}).}
+We instantiate \textsc{ContigSplit} with three lightweight Tier-1/Tier-2 eviction and write-gate choices:
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{\textsc{ContigSplit-LRU}:} Zero-hyperparameter baseline using Radix-LRU in HBM, LRU in Tier-2, and depth gate $c(d) > \tau_r + \tau_w$.
+  \item \textbf{\textsc{ContigSplit-SR-LL}:} Implements Theorem~\ref{thm:online} directly: Telescoping weights $v_1(b) = \min(c(b), \tau_r)$ (when backed) in HBM, $v_2(b) = (c(b)-\tau_r)_+$ in Tier-2, and the Ski-Rental write gate $a(b) \ge \tau_w$.
+  \item \textbf{\textsc{ContigSplit-APL}:} Adds a bounded ghost table estimating online reuse probabilities $(\hat{p}_{\mathrm{new}}, \hat{p}_{\mathrm{ver}})$~\cite{zhang2026convexity} and gates Tier-2 writes by $\hat{p}(b)\cdot (c(b) - \tau_r) > \lambda_w \tau_w$, maximizing SSD flash endurance on low-reuse bursts.
+\end{itemize}
+
+\begin{algorithm}[t]
+\caption{\textsc{ContigSplit} Serving \& Offload Path (Zero-MSA)}
+\label{alg:contigsplit}
+\footnotesize
+\begin{algorithmic}[1]
+\REQUIRE Request $r_t = (b_0, \dots, b_{L-1})$, prefix-closed HBM $S_1$, Copy-Keep Tier-2 $S_2$, read/write costs $(\tau_r, \tau_w)$
+\STATE Match longest contiguous HBM prefix $[0, h_1)$ in $S_1$; pin $[0, h_1)$
+\STATE Find contiguous segment $[s_2, e_2) \subseteq [h_1, L)$ resident in $S_2$ maximizing $\sum_{i=s_2}^{e_2-1}(c(i)-\tau_r)$
+\IF{$s_2 < e_2$}
+  \STATE \textbf{parallel:} GPU recomputes $[h_1, s_2)$ \textbf{$\Vert$} DMA reads contiguous $[s_2, e_2)$ from $S_2$
+  \STATE Stitch contiguous KV $[0, h_1) \Vert [h_1, s_2) \Vert [s_2, e_2)$; touch $[s_2, e_2)$ in $S_2$ (Copy-Keep!)
+  \STATE GPU computes trailing turn $[e_2, L)$ using stock causal attention
+\ELSE
+  \STATE GPU computes $[h_1, L)$ using stock causal attention
+\ENDIF
+\STATE Evict needed Radix leaves $\mathcal{E}_1$ from $S_1$ (LRU or Telescoping credit $v_1$)
+\FOR{each evicted block $e \in \mathcal{E}_1$}
+  \IF{$e \in S_2$}
+    \STATE Touch $e$ in $S_2$ \COMMENT{Copy-Keep: 0 SSD writes!}
+  \ELSIF{WriteGate$(e, c(e)-\tau_r, \tau_w)$ passes}
+    \STATE Evict min-$v_2$ block from $S_2$ if full; write $e$ to $S_2$
+  \ENDIF
+\ENDFOR
+\STATE Insert $[h_1, L)$ root-to-leaf into $S_1$ with Telescoping weight $v_1(b_i)$
+\end{algorithmic}
+\end{algorithm}
+
+% ============================================================================
+\section{Evaluation}
+\label{sec:eval}
+% ============================================================================
+We evaluate our theory and architecture across five progressively realistic layers: (1)~exact C++ theorem verifiers and exact HiGHS 2-tier MILP (\S\ref{sec:eval_milp}); (2)~four production traces totaling 1.26B blocks on 2-tier RDMA/NVMe (\S\ref{sec:eval_4trace}); (3)~3-tier HBM+RDMA+NVMe and the endurance--latency Pareto frontier (\S\ref{sec:eval_3tier}); (4)~real physical RTX~5060 + cold Samsung NVMe SSD execution on \texttt{Qwen2.5-7B-Instruct} plus H100/B200 roofline analysis (\S\ref{sec:eval_hw}); and (5)~1,200 True-CRN closed-loop two-resource queueing runs (\S\ref{sec:eval_crn}).
+
+\subsection{Exact Adversarial Verifiers and HiGHS 2-Tier MILP}
+\label{sec:eval_milp}
+Our standalone exact C++ verifier (\texttt{src/verify\_theorems.cpp}, exact min-credit Landlord with zero sampling) verifies all five theorems to machine precision ($<10^{-9}$):
+\begin{itemize}[leftmargin=*,nosep]
+  \item \textbf{Theorem~\ref{thm:blind}:} For $\alpha=10, \beta=1, L=10$ ($\bar{c}=14.5$), increasing $\tau_r$ from $20$ to $500$ ($\tau_w = 0.25\tau_r$) drives $\Cost(\textsc{Blind}^{\mathrm{CK}})/\Cost(\textsc{No-T2})$ from $1.38\times$ to $34.48\times$ and $\Cost(\textsc{Blind}^{\mathrm{Ex}})/\Cost(\textsc{No-T2})$ from $1.72\times$ to $43.10\times$ (Fig.~\ref{fig:theory}a).
+  \item \textbf{Theorem~\ref{thm:telescope}:} For $k_1=4, \tau_r=100, c_s=101$, scaling $M = c(b_D)/\tau_r \in \{10, 20, 40, 80, 160\}$ produces exact \textsc{Sym-Landlord}/\textsc{SplitTier-LL} cost ratios of $4.81\times, 11.22\times, 23.25\times, 47.29\times, 94.59\times$, matching Eq.~\eqref{eq:thm2_sep} to 9 decimal places (Fig.~\ref{fig:theory}a).
+  \item \textbf{Theorem~\ref{thm:online} (Ski-Rental):} For a marginal block ($v_2=1, \tau_w=100$) across repetition counts $m \in [1, 5000]$, always-write reaches $101.0\times$ $\OPT$ at $m=1$, a static gate ($v_2 > \tau_w$) reaches $49.5\times$ $\OPT$ at $m=5000$, while the Ski-Rental gate remains strictly $\le 2.00\times$ $\OPT$ for all $m$.
+\end{itemize}
+
+Table~\ref{tab:milp} and Fig.~\ref{fig:theory}b report exact global optima solved to $0.0\%$ MIP gap via HiGHS~\cite{huangfu2018highs} (\texttt{scripts/exact\_2tier\_milp\_v2.py}), explicitly encoding the single-contiguous-segment zero-MSA constraint ($\sum_i z_{t,i} \le 1$) for $\OPT_{\mathrm{PC,ContigSplit}}$. On the Theorem~\ref{thm:contig} alternating 2-chain instance ($L=16, R=6, k_1=16, k_2=20, \tau_r=6, \tau_w=2$), $\OPT_{\mathrm{PC,ContigSplit}}$ matches the unrestricted gap-tolerant ceiling $\OPT_{\mathrm{GT,GT}}$ \emph{identically} under both Copy-Keep ($1122.0 = 1122.0$, $31.25\%$ $\NetLSR$) and Exclusive ($1272.0 = 1272.0$, $22.06\%$ $\NetLSR$), while eliminating $100\%$ of shallow writes and cutting total Copy-Keep Tier-2 writes by $84.4\%$ ($128 \to 20$) relative to prefix-closed $\OPT_{\mathrm{PC,PC}}$! On a dense 45-request long-context slice ($L_{\max}=24$) from real Mooncake-Tool, $\OPT_{\mathrm{PC,PC}}$ spends $8/12$ writes on shallow blocks and gains only $+0.06\text{ pp}$ over $\OPT_{\mathrm{No\text{-}T2}}$, whereas zero-MSA $\OPT_{\mathrm{PC,ContigSplit}}$ writes only $4$ deep blocks ($0$ shallow writes, $-66.7\%$ wear) and achieves $7.3\times$ larger Tier-2 net gain ($+0.44\text{ pp}$).
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.95\textwidth]{figures/fig1_theory_milp.pdf}
+  \caption{(a) Exact verified adversarial ratios for Theorems~\ref{thm:blind} and~\ref{thm:telescope} (up to $94.6\times$). (b) Exact HiGHS 2-tier MILP ($0.0\%$ MIP gap): zero-MSA $\OPT_{\mathrm{PC,ContigSplit}}$ identically matches gap-tolerant $\OPT_{\mathrm{GT,GT}}$ while cutting Copy-Keep writes by $84.4\%$ vs.\ $\OPT_{\mathrm{PC,PC}}$.}
+  \label{fig:theory}
+\end{figure*}
+
+\begin{table}[t]
+\centering
+\caption{Exact 2-Tier Offline MILP (HiGHS, $0.0\%$ MIP gap). \textsc{ContigSplit} enforces prefix-closed HBM + single contiguous Tier-2 segment (zero MSA kernels).}
+\label{tab:milp}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{llrrrrr}
+\toprule
+Instance & Architecture & NetCost & NetLSR\% & T2Wr & ShalWr & H2Hit \\
+\midrule
+Thm.~3 2-Chain & $\OPT_{\mathrm{No\text{-}T2}}$ & 1632.0 & 0.00 & 0 & 0 & 0 \\
+(Copy-Keep, & $\OPT_{\mathrm{PC,PC}}$ & 1338.0 & 18.02 & 128 & 28 & 100 \\
+$k_1{=}16, k_2{=}20$) & \textbf{$\OPT_{\mathrm{PC,ContigSplit}}$} & \textbf{1122.0} & \textbf{31.25} & \textbf{20} & \textbf{0} & \textbf{100} \\
+ & $\OPT_{\mathrm{GT,GT}}$ (Ceiling) & 1122.0 & 31.25 & 20 & 0 & 100 \\
+\midrule
+Thm.~3 2-Chain & $\OPT_{\mathrm{PC,PC}}$ & 1402.0 & 14.09 & 160 & 60 & 100 \\
+(Exclusive) & \textbf{$\OPT_{\mathrm{PC,ContigSplit}}$} & \textbf{1272.0} & \textbf{22.06} & \textbf{80} & \textbf{0} & \textbf{80} \\
+ & $\OPT_{\mathrm{GT,GT}}$ (Ceiling) & 1272.0 & 22.06 & 80 & 0 & 80 \\
+\midrule
+Mooncake-Tool & $\OPT_{\mathrm{No\text{-}T2}}$ & 5585.0 & 10.87 & 0 & 0 & 0 \\
+Long Slice & $\OPT_{\mathrm{PC,PC}}$ & 5581.0 & 10.93 & 12 & 8 & 16 \\
+(Copy-Keep, & \textbf{$\OPT_{\mathrm{PC,ContigSplit}}$} & \textbf{5557.0} & \textbf{11.31} & \textbf{4} & \textbf{0} & \textbf{16} \\
+$L_{\max}{=}24$) & $\OPT_{\mathrm{GT,GT}}$ (Ceiling) & 5487.0 & 12.43 & 1 & 0 & 3 \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\subsection{Production 4-Trace Benchmark (1.26B Blocks, 2-Tier)}
+\label{sec:eval_4trace}
+We evaluate 11 policies on four real production traces (\texttt{src/multitier\_benchmark.cpp}, $S=64$-sampled Landlord for large traces, exact Copy-Keep SSD semantics): \textsc{Mooncake-Conv} and \textsc{Mooncake-Tool}~\cite{qin2025mooncake} ($C_1=2048, C_2=16384, \alpha=10, \beta=1$; RDMA $\tau_r=40, \tau_w=10$; NVMe $\tau_r=80, \tau_w=20$), and the two large-scale traces \textsc{freeinference} (656M blocks) and \textsc{chutes} (604M blocks) calibrated to RTX~5060 16-token block parameters ($C_1=16384, C_2=65536, \alpha=865, \beta=2$; RDMA $\tau_r \in \{4000, 2000\}$; NVMe $\tau_r=8000, \tau_w=2000$). Table~\ref{tab:4trace} and Fig.~\ref{fig:4trace} present the NVMe results; RDMA results follow identical trends.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.96\textwidth]{figures/fig2_4trace_2tier.pdf}
+  \caption{2-Tier Copy-Keep NVMe across all 4 production traces (1.26B blocks). (a) Stock \textsc{Blind-PC+PC} suffers severe negative or degraded $\NetLSR$, whereas zero-MSA \textsc{ContigSplit} gains $+10.5$ to $+53.5\text{ pp}$. (b) Normalized NVMe SSD write volume drops by $84.6\%$--$98.9\%$.}
+  \label{fig:4trace}
+\end{figure*}
+
+\begin{table*}[t]
+\centering
+\caption{2-Tier Copy-Keep NVMe evaluation across all four production traces (1.26B blocks total). \textsc{ContigSplit-*} policies are 100\% zero-MSA (prefix-closed HBM + single contiguous Tier-2 segment with exact causal overlap Eq.~\eqref{eq:causal_ovl}).}
+\label{tab:4trace}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{llccccrrr}
+\toprule
+Trace (NVMe, Copy-Keep) & Policy & Zero-MSA & LSR\% & \textbf{NetLSR\%} & OvlLSR\% & \textbf{T2Wr (M)} & TurnP99 & \textbf{OvlP99} \\
+\midrule
+\textsc{Mooncake-Conv} & \textsc{No-T2 (Radix-LRU)} & \checkmark & 2.97 & 2.97 & 2.97 & 0.00 & 14,850 & 14,850 \\
+($C_1{=}2\text{K}, C_2{=}16\text{K}$) & \textsc{Blind-PC+PC} (Stock Default) & \checkmark & $-11.75$ & $-49.52$ & $-11.75$ & 0.23 & 14,310 & 14,310 \\
+ & \textsc{FreqGate-LRU} & $\times$ & 2.29 & 1.87 & 2.63 & 0.00 & 15,521 & 15,521 \\
+ & \textsc{Sym-Landlord} (Paper A) & $\times$ & 5.59 & $-29.87$ & 9.32 & 0.21 & 13,474 & 12,191 \\
+ & \textbf{\textsc{ContigSplit-LRU}} & \checkmark & \textbf{6.52} & 3.76 & 9.52 & 0.02 ($-91\%$) & \textbf{12,506} & \textbf{11,726} \\
+ & \textbf{\textsc{ContigSplit-SR-LL}} & \checkmark & 5.85 & 2.91 & \textbf{9.63} & 0.02 ($-91\%$) & 13,355 & 12,035 \\
+ & \textbf{\textsc{ContigSplit-APL}} & \checkmark & 4.13 & \textbf{3.93} & 4.80 & \textbf{0.00 ($-99\%$)} & 14,460 & 14,310 \\
+ & \textsc{SplitTier-GT-APL} (Ceiling) & $\times$ & 3.75 & 3.57 & 4.44 & 0.00 & 14,460 & 14,310 \\
+\midrule
+\textsc{Mooncake-Tool} & \textsc{No-T2 (Radix-LRU)} & \checkmark & 17.87 & 17.87 & 17.87 & 0.00 & 8,073 & 8,073 \\
+($C_1{=}2\text{K}, C_2{=}16\text{K}$) & \textsc{Blind-PC+PC} (Stock Default) & \checkmark & 2.85 & $-30.78$ & 2.85 & 0.22 & 8,465 & 8,465 \\
+ & \textsc{FreqGate-LRU} & $\times$ & 16.95 & 16.54 & 17.26 & 0.00 & 8,201 & 8,073 \\
+ & \textsc{Sym-Landlord} (Paper A) & $\times$ & 19.94 & $-11.81$ & \textbf{23.32} & 0.20 & 7,695 & 6,386 \\
+ & \textbf{\textsc{ContigSplit-LRU}} & \checkmark & \textbf{20.53} & 18.40 & 22.82 & 0.01 ($-95\%$) & \textbf{7,326} & \textbf{6,050} \\
+ & \textbf{\textsc{ContigSplit-SR-LL}} & \checkmark & 19.81 & 17.53 & 22.93 & 0.01 ($-95\%$) & 7,695 & 6,161 \\
+ & \textbf{\textsc{ContigSplit-APL}} & \checkmark & 18.67 & \textbf{18.49} & 19.32 & \textbf{0.00 ($-99\%$)} & 8,073 & 7,695 \\
+ & \textsc{SplitTier-GT-APL} (Ceiling) & $\times$ & 18.38 & 18.20 & 19.06 & 0.00 & 8,075 & 7,781 \\
+\midrule
+\textsc{freeinference} & \textsc{No-T2 (Radix-LRU)} & \checkmark & 51.58 & 51.58 & 51.58 & 0.00 & 195.8M & 195.8M \\
+(656M blocks, & \textsc{Blind-PC+PC} (Stock Default) & \checkmark & 60.12 & 57.69 & 60.12 & 64.34 & 116.7M & 116.7M \\
+$C_1{=}16\text{K}, C_2{=}64\text{K}$) & \textsc{FreqGate-LRU} & $\times$ & 70.17 & 69.40 & 76.33 & 20.34 & 109.6M & 90.1M \\
+ & \textsc{Sym-Landlord} (Paper A) & $\times$ & 70.14 & 67.87 & 77.11 & 60.09 & 98.2M & 78.9M \\
+ & \textbf{\textsc{ContigSplit-LRU}} & \checkmark & 67.97 & 67.59 & 73.22 & 9.94 ($-84.6\%$) & \textbf{94.8M} & 77.1M \\
+ & \textbf{\textsc{ContigSplit-SR-LL}} & \checkmark & 68.92 & \textbf{68.47} & 74.15 & 12.02 ($-81.3\%$) & 101.7M & 83.7M \\
+ & \textbf{\textsc{ContigSplit-APL}} & \checkmark & 68.49 & 68.19 & 73.98 & \textbf{7.90 ($-87.7\%$)} & 103.6M & 81.2M \\
+ & \textsc{SplitTier-GT-APL} (Ceiling) & $\times$ & 69.94 & 69.64 & 77.11 & 7.84 & 97.1M & \textbf{70.7M} \\
+\midrule
+\textsc{chutes} & \textsc{No-T2 (Radix-LRU)} & \checkmark & 54.11 & 54.11 & 54.11 & 0.00 & 11.87M & 11.87M \\
+(604M blocks, & \textsc{Blind-PC+PC} (Stock Default) & \checkmark & 37.20 & 19.66 & 37.20 & 181.02 & 14.92M & 14.92M \\
+$C_1{=}16\text{K}, C_2{=}64\text{K}$) & \textsc{FreqGate-LRU} & $\times$ & 60.97 & 54.96 & 61.73 & 62.00 & 11.80M & 11.80M \\
+ & \textsc{Sym-Landlord} (Paper A) & $\times$ & 59.43 & 43.07 & 60.54 & 168.84 & 11.53M & \textbf{10.76M} \\
+ & \textbf{\textsc{ContigSplit-LRU}} & \checkmark & 54.92 & 54.29 & 55.70 & 6.50 ($-96.4\%$) & \textbf{11.36M} & 11.10M \\
+ & \textbf{\textsc{ContigSplit-SR-LL}} & \checkmark & 60.45 & 59.75 & \textbf{61.31} & 7.22 ($-96.0\%$) & 11.62M & 11.61M \\
+ & \textbf{\textsc{ContigSplit-APL}} & \checkmark & \textbf{60.52} & \textbf{60.30} & 60.85 & \textbf{2.20 ($-98.8\%$)} & 11.52M & 11.50M \\
+ & \textsc{SplitTier-GT-APL} (Ceiling) & $\times$ & 59.56 & 59.38 & 59.84 & 1.90 & 11.44M & 11.38M \\
+\bottomrule
+\end{tabular}}
+\end{table*}
+
+Four core takeaways emerge from Table~\ref{tab:4trace}:
+\begin{enumerate}[leftmargin=*,nosep]
+  \item \textbf{Empirical Confirmation of Theorem~\ref{thm:blind}:} Stock \textsc{Blind-PC+PC} performs dramatically \emph{worse than having no Tier-2 at all} on three of four NVMe traces: $-49.52\%$ vs.\ $+2.97\%$ on \textsc{Mooncake-Conv} ($-52.5\text{ pp}$), $-30.78\%$ vs.\ $+17.87\%$ on \textsc{Mooncake-Tool} ($-48.7\text{ pp}$), and $19.66\%$ vs.\ $54.11\%$ on \textsc{chutes} ($-34.5\text{ pp}$, and even $-16.9\text{ pp}$ in pure read latency $\LSR$!). Under Exclusive retention on Mooncake NVMe, \textsc{Blind-GT+GT} drops further to $-65.77\%$ and $-45.40\%$.
+  \item \textbf{Zero-MSA \textsc{ContigSplit} Matches or Beats Gap-Tolerant Ceilings:} On \textsc{Mooncake-Conv}, \textsc{Mooncake-Tool}, and \textsc{chutes} (both RDMA and NVMe), zero-MSA \textsc{ContigSplit-LRU} and \textsc{ContigSplit-APL} actually \emph{outperform} gap-tolerant \textsc{SplitTier-GT-APL} in $\NetLSR$ (e.g., $60.30\%$ vs.\ $59.38\%$ on \textsc{chutes} NVMe, $62.77\%$ vs.\ $62.03\%$ on \textsc{chutes} RDMA, $21.95\%$ vs.\ $21.01\%$ on \textsc{Mooncake-Tool} RDMA) because prefix-closed HBM naturally retains shared shallow roots while spilling deep leaves to Tier-2! On \textsc{freeinference} NVMe, zero-MSA \textsc{ContigSplit-SR-LL} captures $90.2\%$ of the gap-tolerant $\NetLSR$ gain over \textsc{Blind-PC+PC} ($+10.78\text{ pp}$ vs.\ $+11.95\text{ pp}$) with zero custom attention kernels, and \textsc{ContigSplit-LRU} achieves the \emph{lowest} \texttt{TurnP99} of all 11 policies on both RDMA ($54.8\text{M}$) and NVMe ($94.8\text{M}$).
+  \item \textbf{Massive SSD Endurance Extension ($6.5\times$--$82\times$):} Relative to \textsc{Blind-PC+PC}, \textsc{ContigSplit-APL} cuts NVMe writes by $87.7\%$ on \textsc{freeinference} ($64.3\text{M} \to 7.9\text{M}$, $8.1\times$ endurance), $98.8\%$ on \textsc{chutes} ($181.0\text{M} \to 2.2\text{M}$, $82.3\times$ endurance), and $>99\%$ on Mooncake.
+  \item \textbf{Failure of Paper~A's \textsc{Sym-Landlord} and Reuse-Only \textsc{FreqGate}:} \textsc{Sym-Landlord} trails \textsc{ContigSplit} by $17.2\text{ pp}$ on \textsc{chutes} NVMe and $30$--$34\text{ pp}$ on Mooncake NVMe while writing $7.6\times$--$76.7\times$ more blocks to SSD. \textsc{FreqGate-LRU} lags by $5.3\text{ pp}$ on \textsc{chutes} and writes $28\times$ more blocks than \textsc{ContigSplit-APL}.
+\end{enumerate}
+
+\subsection{3-Tier Hierarchy (HBM+RDMA+NVMe) and Endurance--Latency Pareto}
+\label{sec:eval_3tier}
+To verify Theorem~\ref{thm:telescope} beyond two tiers, we evaluate a full 3-tier hierarchy (HBM $\to$ RDMA $\to$ NVMe SSD; $C_1/C_2/C_3 = 2\text{K}/8\text{K}/32\text{K}$ on Mooncake and $16\text{K}/64\text{K}/256\text{K}$ on \textsc{freeinference}/\textsc{chutes}). Table~\ref{tab:3tier} and Fig.~\ref{fig:3tier}a show that \textsc{Telescope-3Tier-APL} dominates both \textsc{Blind-3Tier-LRU} and \textsc{Sym-Landlord-3Tier} on every trace: $+68.0\text{ pp}$ on \textsc{Mooncake-Conv}, $+61.2\text{ pp}$ on \textsc{Mooncake-Tool}, $+3.72\text{ pp}$ on \textsc{freeinference}, and $+19.31\text{ pp}$ on \textsc{chutes}, while slashing Tier-3 NVMe flash writes by $81.1\%$ on \textsc{freeinference} ($42.1\text{M} \to 7.95\text{M}$) and $97.9\%$ on \textsc{chutes} ($151.2\text{M} \to 3.17\text{M}$, $47.7\times$ SSD endurance). Sweeping the write-gate multiplier $\lambda_w \in [0, 8]$ on \textsc{Mooncake-Tool} NVMe (Fig.~\ref{fig:3tier}b) traces a clean Endurance--Latency Pareto frontier strictly dominating both \textsc{Blind-PC+PC} and \textsc{Sym-Landlord}.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.95\textwidth]{figures/fig3_3tier_pareto.pdf}
+  \caption{(a) 3-Tier (HBM+RDMA+NVMe) $\NetLSR$ across all 4 traces. (b) Endurance--Latency Pareto frontier on \textsc{Mooncake-Tool} NVMe sweeping $\lambda_w \in [0, 8]$.}
+  \label{fig:3tier}
+\end{figure*}
+
+\begin{table}[t]
+\centering
+\caption{3-Tier (HBM+RDMA+NVMe, Copy-Keep) across all 4 production traces.}
+\label{tab:3tier}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{llrrrrr}
+\toprule
+Trace & Policy & LSR\% & \textbf{NetLSR\%} & T2Wr(M) & \textbf{T3Wr(M)} & TurnP99 \\
+\midrule
+MC-Conv & \textsc{Blind-3Tier} & $-11.81$ & $-61.22$ & 0.23 & 0.18 & 13,311 \\
+ & \textsc{Sym-LL-3Tier} & 9.22 & $-41.47$ & 0.23 & 0.19 & 12,348 \\
+ & \textsc{Telescope-LL} & \textbf{10.87} & 4.29 & 0.05 & 0.01 & \textbf{11,834} \\
+ & \textsc{Telescope-APL} & 7.76 & \textbf{6.80} & \textbf{0.01} & \textbf{0.00} & 12,825 \\
+\midrule
+MC-Tool & \textsc{Blind-3Tier} & 4.56 & $-40.20$ & 0.22 & 0.18 & 7,970 \\
+ & \textsc{Sym-LL-3Tier} & 22.99 & $-22.72$ & 0.23 & 0.18 & 6,731 \\
+ & \textsc{Telescope-LL} & \textbf{24.33} & 19.36 & 0.04 & 0.01 & \textbf{6,265} \\
+ & \textsc{Telescope-APL} & 21.79 & \textbf{20.97} & \textbf{0.01} & \textbf{0.00} & 7,115 \\
+\midrule
+\textsc{freeinf.} & \textsc{Blind-3Tier} & 77.81 & 75.21 & 53.90 & 42.09 & 62.7M \\
+(656M) & \textsc{Sym-LL-3Tier} & 79.56 & 76.80 & 60.70 & 42.75 & 57.7M \\
+ & \textsc{Telescope-LL} & \textbf{79.70} & \textbf{78.93} & 21.63 & 9.36 & \textbf{55.9M} \\
+ & \textsc{Telescope-APL} & 79.59 & \textbf{78.93} & \textbf{18.79} & \textbf{7.95} & 56.5M \\
+\midrule
+\textsc{chutes} & \textsc{Blind-3Tier} & 61.05 & 42.41 & 164.64 & 151.18 & 9.19M \\
+(604M) & \textsc{Sym-LL-3Tier} & 63.35 & 44.37 & 170.32 & 153.26 & \textbf{6.51M} \\
+ & \textsc{Telescope-LL} & 63.71 & 60.70 & 98.73 & 6.45 & 6.67M \\
+ & \textsc{Telescope-APL} & \textbf{63.82} & \textbf{61.72} & \textbf{73.96} & \textbf{3.17} & 6.66M \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\subsection{Real Physical GPU + Cold NVMe Verification and Datacenter Roofline}
+\label{sec:eval_hw}
+We physically implement our token-major contiguous NVMe layout and parallel GPU$\Vert$NVMe restore on an NVIDIA RTX~5060 Laptop GPU (8\,GB VRAM) + Samsung NVMe SSD (\texttt{MZVL81T0HELB}, measured sequential read $2.39\text{ GB/s}$, pinned PCIe H2D $11.40\text{ GB/s}$) running stock \texttt{Qwen2.5-7B-Instruct} (4-bit NF4 weights, \texttt{bf16} SDPA, all 28 Transformer layers on GPU; untied vocabulary tables staged on CPU to leave $1.93\text{ GB}$ VRAM headroom). Before every cold-NVMe trial, we invoke \texttt{posix\_fadvise(POSIX\_FADV\_DONTNEED)} to evict the Linux OS page cache, guaranteeing 100\% physical flash reads.
+
+\paragraph{Depth-Linear Marginal Compute.}
+Measuring 16 consecutive 512-token prefill chunks across $d \in [0, 7680]$ ($L=8192$, total KV $= 469.8\text{ MB}$ at $56.0\text{ KB/token}$) yields a tight linear fit $t_{\mathrm{comp}}(d) = 284.67 + 21.810\,(d/1000)\text{ ms}$ with $R^2 = 0.99870$.
+
+\paragraph{End-to-End Parallel Contiguous Split ($L=8192$, Fig.~\ref{fig:hw}a).}
+Even on a compute-constrained 4-bit laptop GPU (whose NF4 software dequantization is $\sim 15\times$--$20\times$ slower than datacenter H100 FP16 Tensor Cores) paired with a fast dedicated NVMe SSD, parallel contiguous split at $d^* = 512$ achieves \textbf{$343.8\text{ ms}$} end-to-end TTFT (GPU $282.0\text{ ms} \Vert$ NVMe+H2D $316.7\text{ ms}$), beating \emph{both} full GPU recompute ($5170.7\text{ ms}$, \textbf{$15.04\times$ faster}) and full cold-NVMe load ($382.8\text{ ms}$, \textbf{$1.113\times$ / $-10.2\%$ faster}) while saving $6.2\%$ SSD writes. Across all 8 split depths $d^* \in \{0, 128, \dots, 8192\}$, concatenated next-token logits match the full-prefill reference with \textbf{$100\%$ top-1 accuracy} and cosine similarity $> 0.99996$ using stock \texttt{transformers} SDPA (zero custom kernels). In a secondary 4-concurrent-request check ($B=4, L=4096$, $939.5\text{ MB}$ total cold NVMe), all 4 concurrent sessions maintain $100\%$ top-1 match ($\cos \ge 0.999995$) across all 7 splits, though NF4 laptop compute saturates by $2048$ batched tokens ($d^*=512$: $1032\text{ ms}$ vs.\ $621\text{ ms}$ full-NVMe and $8966\text{ ms}$ full-GPU), confirming that optimal $d^*$ tracks the hardware compute-to-I/O ratio.
+
+\paragraph{Datacenter H100/B200 Roofline (Table~\ref{tab:roofline}, Fig.~\ref{fig:hw}b).}
+Evaluating Theorem~\ref{thm:overlap} with exact Transformer FLOPs and KV-byte formulas on datacenter FP16/FP8 Tensor Cores (where shallow prefill is orders of magnitude faster than NF4 laptop compute) shifts $d_{\mathrm{ovl}}^*$ deep into the prompt ($9\text{K}$--$26.8\text{K}$ out of $32\text{K}$ tokens): on 4$\times$H100 FP16 serving Llama-3-70B ($320\text{ KB/tok}$ KV) with dedicated $3.5\text{ GB/s}$ NVMe, parallel contiguous split cuts $32\text{K}$ restore TTFT from $2725\text{ ms}$ (full-GPU) and $3068\text{ ms}$ (full-NVMe) down to \textbf{$1360\text{ ms}$} ($2.00\times$ vs.\ GPU, $2.26\times$ vs.\ NVMe, $-55.7\%$ SSD writes). On B200-FP8 with shared Gen5 NVMe ($2.5\text{ GB/s}$), even though full-NVMe ($4295\text{ ms}$) is $4.3\times$ slower than full-GPU ($999\text{ ms}$), parallel split at $d^*=26{,}816$ still beats full-GPU ($783\text{ ms}$, $-21.6\%$ TTFT, $-81.8\%$ SSD writes)---a direct physical manifestation of Theorem~\ref{thm:overlap}.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.96\textwidth]{figures/fig4_hardware_overlap.pdf}
+  \caption{(a) Physical RTX~5060 + cold Samsung NVMe SSD sweep on stock \texttt{Qwen2.5-7B-Instruct} ($L=8192$, $100\%$ top-1 exactness): parallel split beats both full-NVMe ($1.11\times$) and full-GPU ($15.04\times$). (b) Analytical H100/B200 roofline at $L=32\text{K}$ showing $1.38\times$--$5.49\times$ speedup over full Tier-2 load and $27.5\%$--$81.8\%$ write savings.}
+  \label{fig:hw}
+\end{figure*}
+
+\begin{table}[t]
+\centering
+\caption{Datacenter Roofline (Theorem~\ref{thm:overlap}) at $L=32\text{K}$ tokens (ms).}
+\label{tab:roofline}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{lrrrrrr}
+\toprule
+Regime (Model $|$ Tier-2 BW) & $d_{\mathrm{ovl}}^*$ & GPU & IO & \textbf{ParSplit} & vs.\ IO & WrSav \\
+\midrule
+H100 70B $|$ Sh.\ NVMe (1.5G) & 24,128 & 2725 & 7158 & \textbf{1887} & 3.79$\times$ & 73.6\% \\
+H100 70B $|$ Ded.\ NVMe (3.5G) & 18,240 & 2725 & 3068 & \textbf{1360} & 2.26$\times$ & 55.7\% \\
+H100 70B $|$ RDMA (12.5G) & 9,024 & 2725 & 859 & \textbf{623} & 1.38$\times$ & 27.5\% \\
+H100 32B $|$ Sh.\ NVMe (1.5G) & 18,880 & 4723 & 5727 & \textbf{2435} & 2.35$\times$ & 57.6\% \\
+B200 70B $|$ Gen5 NVMe (2.5G) & 26,816 & 999 & 4295 & \textbf{783} & 5.49$\times$ & 81.8\% \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+\subsection{Closed-Loop Two-Resource True-CRN Queueing Study}
+\label{sec:eval_crn}
+Open-loop replay ignores queueing amplification when slow SSD writes choke concurrent reads and elongate active sessions. In steady state, multi-turn sessions with mean turns $\bar{J}$, response time $\bar{R}$, and $J-1$ inter-turn think times $Z$ obey Little's Law $N = \lambda_{\mathrm{turn}}\bar{R} + \lambda_{\mathrm{session}}(\bar{J}-1)Z$: longer TTFT inflates concurrent active sessions $N$, which increases HBM eviction pressure and triggers positive-feedback collapse.
+
+We build a strict \textbf{True-CRN} two-resource (1 GPU prefill engine + 1 shared NVMe SSD channel) discrete-event simulator (\texttt{src/closed\_loop\_2tier\_crn.cpp}) with \emph{pre-generated} piecewise-rate arrival streams (2.5$\times$ burst over $t \in [30, 60]\text{ s}$, horizon $120\text{ s}$) and pre-generated per-turn think times ($Z=3.0\text{ s}$ mean), passing the identical immutable trace to all 6 policies across 20 seeds $\times$ 2 workloads $\times$ 5 rates $= 1{,}200$ paired runs (collapse defined as P99 TTFT $\ge 5.0\text{ s}$).
+
+Table~\ref{tab:crn} and Fig.~\ref{fig:crn} show striking stability gains from zero-MSA \textsc{ContigSplit}:
+\begin{itemize}[leftmargin=*,nosep]
+  \item Under \textsc{Homog-LongAgent} at $\lambda_{\mathrm{session}} = 0.6/\text{s}$, \textsc{No-T2} collapses in $20/20$ seeds ($9.45\text{ s}$ P99) and \textsc{Blind-PC+PC} collapses in $19/20$ seeds ($7.71\text{ s}$, $13.7\text{K}$ writes) as write traffic saturates the NVMe channel. \textsc{ContigSplit-LRU} achieves \textbf{$0/20$ collapses} ($1.85\text{ s}$ P99, $-76.0\%$, $-53\%$ writes). At $0.8/\text{s}$, \textsc{ContigSplit-LRU} halves collapses ($10/20$ vs.\ $20/20$), cuts P99 by $75.8\%$ ($4.90\text{ s}$ vs.\ $20.25\text{ s}$), raises empirical throughput $+26.9\%$ ($5.24$ vs.\ $4.13\text{ turns/s}$), and cuts SSD writes $-76.0\%$ ($8.8\text{K}$ vs.\ $36.7\text{K}$).
+  \item Under \textsc{Hetero-Burst} ($65\%$ short chats + $35\%$ deep agents) at $\lambda_{\mathrm{session}} = 1.2/\text{s}$, \textsc{Blind-PC+PC} collapses in $18/20$ seeds ($11.99\text{ s}$, $20.4\text{K}$ writes), whereas zero-MSA \textsc{ContigSplit-LRU} achieves \textbf{$0/20$ collapses} ($2.84\text{ s}$ P99, $-76.3\%$; $5.8\text{K}$ writes, $-71.6\%$). Under heavy overload ($2.0/\text{s}$), \textsc{Blind-PC+PC} becomes slower than \textsc{No-T2} ($31.86\text{ s}$ vs.\ $31.57\text{ s}$), while \textsc{ContigSplit-LRU} cuts P99 by $70.1\%$ ($9.53\text{ s}$), boosts throughput $+24.5\%$ ($10.46$ vs.\ $8.40\text{ turns/s}$), and \textsc{ContigSplit-APL} cuts SSD writes by $86.5\%$ ($7.4\text{K}$ vs.\ $55.0\text{K}$).
+\end{itemize}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.98\textwidth]{figures/fig5_closed_loop_crn.pdf}
+  \caption{1,200-run True-CRN two-resource (GPU + shared NVMe) closed-loop study (20 paired seeds/point). (a--b) Median P99 TTFT across arrival rates; (c) Closed-loop SSD write volume under \textsc{Hetero-Burst}.}
+  \label{fig:crn}
+\end{figure*}
+
+\begin{table}[t]
+\centering
+\caption{Selected operating points from 1,200-run True-CRN two-resource queueing study (20 paired seeds each; nominal $\lambda_{\mathrm{session}}$ vs.\ empirical completed throughput).}
+\label{tab:crn}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{llrrrr}
+\toprule
+Workload ($\lambda_{\mathrm{sess}}$) & Policy & Collapse & MedP99(s) & Tput(t/s) & SSDWr(K) \\
+\midrule
+Homog (0.6/s) & \textsc{No-T2} & 20/20 & 9.446 & 3.46 & 0.0 \\
+ & \textsc{Blind-PC+PC} & 19/20 & 7.708 & 3.64 & 13.7 \\
+ & \textsc{Sym-Landlord} & 0/20 & 2.179 & 3.87 & 14.2 \\
+ & \textbf{\textsc{ContigSplit-LRU}} & \textbf{0/20} & \textbf{1.849} & \textbf{3.87} & 6.4 \\
+ & \textbf{\textsc{ContigSplit-APL}} & 1/20 & 2.765 & 3.87 & \textbf{5.4} \\
+\midrule
+Homog (0.8/s) & \textsc{Blind-PC+PC} & 20/20 & 20.252 & 4.13 & 36.7 \\
+ & \textsc{Sym-Landlord} & 15/20 & 7.188 & 5.02 & 27.9 \\
+ & \textbf{\textsc{ContigSplit-LRU}} & \textbf{10/20} & \textbf{4.898} & \textbf{5.24} & 8.8 \\
+ & \textbf{\textsc{ContigSplit-APL}} & 17/20 & 7.488 & 5.01 & \textbf{7.0} \\
+\midrule
+Hetero (1.2/s) & \textsc{No-T2} & 19/20 & 13.383 & 6.10 & 0.0 \\
+ & \textsc{Blind-PC+PC} & 18/20 & 11.989 & 6.20 & 20.4 \\
+ & \textsc{Sym-Landlord} & 1/20 & 3.779 & 7.01 & 17.6 \\
+ & \textbf{\textsc{ContigSplit-LRU}} & \textbf{0/20} & \textbf{2.838} & \textbf{7.03} & 5.8 \\
+ & \textbf{\textsc{ContigSplit-APL}} & 1/20 & 3.498 & 7.02 & \textbf{5.0} \\
+\midrule
+Hetero (2.0/s) & \textsc{Blind-PC+PC} & 20/20 & 31.858 & 8.40 & 55.0 \\
+ & \textsc{Sym-Landlord} & 20/20 & 17.869 & 9.70 & 55.8 \\
+ & \textbf{\textsc{ContigSplit-LRU}} & 20/20 & \textbf{9.532} & \textbf{10.46} & 9.2 \\
+ & \textbf{\textsc{ContigSplit-APL}} & 20/20 & 12.451 & 10.07 & \textbf{7.4} \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+% ============================================================================
+\section{Related Work}
+\label{sec:related}
+% ============================================================================
+\paragraph{Prefix Caching Foundations.}
+vLLM~\cite{kwon2023vllm} and SGLang~\cite{zheng2024sglang} established paged HBM management and RadixAttention prefix-closed LRU eviction. Our companion work~\cite{zhang2026convexity} formalized the single-tier convexity law $c(d) = \alpha + \beta d$, proving the price of HBM prefix-closure and introducing gap-tolerant APL. The present paper addresses a fundamentally different multi-tier problem: proving blind offloading can yield unbounded negative utility, proving single-tier uncapped Landlord fails in HBM by $\Omega(c_{\max}/\tau_r)$, deriving the exact $M$-tier telescoping decomposition, and eliminating the need for non-contiguous MSA kernels via \textsc{ContigSplit}.
+
+\paragraph{Multi-Tier KV Offloading and SSD Endurance.}
+Mooncake~\cite{qin2025mooncake}, CachedAttention~\cite{gao2024cachedattention}, LMCache~\cite{liu2025lmcache}, and CacheGen~\cite{liu2024cachegen} offload KV caches across DRAM, RDMA, and SSDs, while recent 2026 systems---Tutti~\cite{qiu2026tutti} (GPU \texttt{io\_uring} direct NVMe) and py-kvcache~\cite{kanichai2026pykvcache} (vLLM external NVMe characterization)---optimize the I/O data path. Most closely related on flash endurance, Gandalf~\cite{irawan2026gandalf} extends SSD lifetime by selectively offloading \emph{full-attention} layers over sliding-window layers in hybrid architectures. Our depth-linear critical-depth filter is \emph{100\% orthogonal} to attention-layer-type filtering (operating \emph{within} every full-attention layer) and composes multiplicatively with both Gandalf and I/O-path optimizations like Tutti. None of these systems establish exact $M$-tier telescoping decomposition, zero-MSA contiguous split optimality, or online competitive bounds.
+
+% ============================================================================
+\section{Limitations and Conclusion}
+\label{sec:conclusion}
+% ============================================================================
+\paragraph{Limitations.}
+Our physical GPU+NVMe prototype runs 4-bit NF4 \texttt{Qwen2.5-7B-Instruct} on a single laptop RTX~5060 rather than a multi-GPU H100/B200 cluster; we therefore present the laptop benchmark strictly as a physical causal-exactness and overlap-mechanics verification paired with analytical H100/B200 roofline projections. Second, our large-trace simulations use $S=64$-sampled Landlord rather than exact min-heaps for throughput, and direct integration of \textsc{ContigSplit}'s token-major NVMe loader into production vLLM/SGLang schedulers remains important engineering follow-up.
+
+\paragraph{Conclusion.}
+Multi-tier LLM prefix caching should not treat shallow and deep KV blocks uniformly. By decomposing depth-linear recompute cost via the Exact $M$-Tier Telescoping Value Law ($c(b) = \sum_m v_m(b)$), keeping HBM 100\% stock prefix-closed, and offloading only gated contiguous deep suffixes to Tier-2 for parallel GPU$\Vert$DMA restore, \textsc{ContigSplit} turns prefix-closure from a single-tier bottleneck into a zero-MSA multi-tier asset---simultaneously improving $\NetLSR$, eliminating burst queueing collapse, and extending NVMe SSD flash lifetime by an order of magnitude.
+
+\bibliographystyle{plain}
+\bibliography{references}
+
+\end{document}

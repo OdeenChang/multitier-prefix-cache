@@ -1,0 +1,12 @@
+__pycache__/
+*.pyc
+*.bin
+verify_theorems
+multitier_benchmark
+closed_loop_2tier_crn
+tier_probe_4trace
+paper/*.aux
+paper/*.bbl
+paper/*.blg
+paper/*.log
+paper/*.out

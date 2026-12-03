@@ -1,0 +1,5 @@
+trace,policy,lsr_add,net_lsr,h1_pct,h2_pct,h3_pct,t2_wr_m,t3_wr_m,turn_p99
+freeinference,Blind-3Tier-LRU,77.81,75.21,60.94,30.98,1.70,53.90,42.09,62697761
+freeinference,Sym-Landlord-3Tier,79.56,76.80,59.53,22.19,0.90,60.70,42.75,57728190
+freeinference,Telescope-3Tier-LL,79.70,78.93,59.53,21.32,0.35,21.63,9.36,55867369
+freeinference,Telescope-3Tier-APL,79.59,78.93,59.65,20.54,0.29,18.79,7.95,56464226

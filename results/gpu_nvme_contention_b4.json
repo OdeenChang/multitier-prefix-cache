@@ -1,0 +1,88 @@
+{
+  "gpu": "NVIDIA GeForce RTX 5060 Laptop GPU",
+  "model": "Qwen2.5-7B-Instruct (NF4/bf16 SDPA)",
+  "batch_concurrent": 4,
+  "L_tokens": 4096,
+  "total_kv_mb": 939.52,
+  "sweep": [
+    {
+      "d_star": 0,
+      "total_nvme_mb": 939.5,
+      "ssd_write_saved_pct": 0.0,
+      "wall_ttft_ms": 620.54,
+      "gpu_branch_ms": 0.0,
+      "io_branch_ms": 553.85,
+      "all4_top1_match": true,
+      "min_logit_cos_sim": 0.9999947
+    },
+    {
+      "d_star": 512,
+      "total_nvme_mb": 822.1,
+      "ssd_write_saved_pct": 12.5,
+      "wall_ttft_ms": 1032.2,
+      "gpu_branch_ms": 947.17,
+      "io_branch_ms": 539.82,
+      "all4_top1_match": true,
+      "min_logit_cos_sim": 0.9999947
+    },
+    {
+      "d_star": 768,
+      "total_nvme_mb": 763.4,
+      "ssd_write_saved_pct": 18.8,
+      "wall_ttft_ms": 1474.79,
+      "gpu_branch_ms": 1390.36,
+      "io_branch_ms": 626.3,
+      "all4_top1_match": true,
+      "min_logit_cos_sim": 0.9999947
+    },
+    {
+      "d_star": 1024,
+      "total_nvme_mb": 704.6,
+      "ssd_write_saved_pct": 25.0,
+      "wall_ttft_ms": 1944.58,
+      "gpu_branch_ms": 1859.74,
+      "io_branch_ms": 614.57,
+      "all4_top1_match": true,
+      "min_logit_cos_sim": 0.9999947
+    },
+    {
+      "d_star": 1536,
+      "total_nvme_mb": 587.2,
+      "ssd_write_saved_pct": 37.5,
+      "wall_ttft_ms": 2994.6,
+      "gpu_branch_ms": 2910.29,
+      "io_branch_ms": 587.64,
+      "all4_top1_match": true,
+      "min_logit_cos_sim": 0.9999947
+    },
+    {
+      "d_star": 2048,
+      "total_nvme_mb": 469.8,
+      "ssd_write_saved_pct": 50.0,
+      "wall_ttft_ms": 4077.02,
+      "gpu_branch_ms": 3992.2,
+      "io_branch_ms": 541.28,
+      "all4_top1_match": true,
+      "min_logit_cos_sim": 0.9999947
+    },
+    {
+      "d_star": 4096,
+      "total_nvme_mb": 0.0,
+      "ssd_write_saved_pct": 100.0,
+      "wall_ttft_ms": 8966.29,
+      "gpu_branch_ms": 8899.17,
+      "io_branch_ms": 0.0,
+      "all4_top1_match": true,
+      "min_logit_cos_sim": 0.9999947
+    }
+  ],
+  "summary": {
+    "full_gpu_ttft_ms": 8966.29,
+    "full_nvme_ttft_ms": 620.54,
+    "best_split_d_star": 0,
+    "best_split_ttft_ms": 620.54,
+    "speedup_vs_full_gpu": 14.449,
+    "speedup_vs_full_nvme": 1.0,
+    "ssd_write_saved_pct_at_best": 0.0
+  }
+}

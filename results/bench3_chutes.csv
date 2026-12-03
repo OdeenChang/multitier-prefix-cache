@@ -1,0 +1,5 @@
+trace,policy,lsr_add,net_lsr,h1_pct,h2_pct,h3_pct,t2_wr_m,t3_wr_m,turn_p99
+chutes,Blind-3Tier-LRU,61.05,42.41,63.25,9.65,2.12,164.64,151.18,9185123
+chutes,Sym-Landlord-3Tier,63.35,44.37,59.97,6.46,0.12,170.32,153.26,6514954
+chutes,Telescope-3Tier-LL,63.71,60.70,60.49,5.63,0.06,98.73,6.45,6667929
+chutes,Telescope-3Tier-APL,63.82,61.72,61.02,4.82,0.03,73.96,3.17,6664201

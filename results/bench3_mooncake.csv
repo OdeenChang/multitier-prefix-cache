@@ -1,0 +1,9 @@
+trace,policy,lsr_add,net_lsr,h1_pct,h2_pct,h3_pct,t2_wr_m,t3_wr_m,turn_p99
+Mooncake-Conv,Blind-3Tier-LRU,-11.81,-61.22,5.50,14.81,14.44,0.23,0.18,13311
+Mooncake-Conv,Sym-Landlord-3Tier,9.22,-41.47,5.39,4.88,1.49,0.23,0.19,12348
+Mooncake-Conv,Telescope-3Tier-LL,10.87,4.29,5.43,6.15,0.34,0.05,0.01,11834
+Mooncake-Conv,Telescope-3Tier-APL,7.76,6.80,5.89,2.38,0.00,0.01,0.00,12825
+Mooncake-Tool,Blind-3Tier-LRU,4.56,-40.20,34.81,10.60,9.35,0.22,0.18,7970
+Mooncake-Tool,Sym-Landlord-3Tier,22.99,-22.72,34.72,3.52,0.74,0.23,0.18,6731
+Mooncake-Tool,Telescope-3Tier-LL,24.33,19.36,34.75,4.37,0.05,0.04,0.01,6265
+Mooncake-Tool,Telescope-3Tier-APL,21.79,20.97,35.11,1.62,0.00,0.01,0.00,7115
