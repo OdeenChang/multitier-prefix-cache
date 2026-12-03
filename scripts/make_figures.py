@@ -140,9 +140,10 @@ def make_fig2():
     traces = ["Mooncake-Conv", "Mooncake-Tool", "freeinference", "chutes"]
     tlabels = ["MC-Conv\n(NVMe)", "MC-Tool\n(NVMe)", "freeinference\n(656M)", "chutes\n(604M)"]
     pols = ["No-T2(Radix-LRU)", "Blind-PC+PC", "FreqGate-LRU", "Sym-Landlord",
-            "ContigSplit-LRU", "ContigSplit-APL", "SplitTier-GT-APL"]
+            "DepthGate-LRU", "ContigSplit-LRU", "ContigSplit-APL", "SplitTier-GT-APL"]
     short = {"No-T2(Radix-LRU)": "No-T2", "Blind-PC+PC": "Blind-PC+PC", "FreqGate-LRU": "FreqGate",
-             "Sym-Landlord": "Sym-Landlord", "ContigSplit-LRU": "ContigSplit-LRU",
+             "Sym-Landlord": "Sym-Landlord", "DepthGate-LRU": "DepthGate(GT)",
+             "ContigSplit-LRU": "ContigSplit-LRU",
              "ContigSplit-APL": "ContigSplit-APL", "SplitTier-GT-APL": "SplitTier-GT"}
 
     def get_row(tr, p):
@@ -151,9 +152,9 @@ def make_fig2():
                 return r
         raise KeyError((tr, p))
 
-    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(7.5, 3.0), dpi=300)
+    fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(7.6, 3.05), dpi=300)
     x = np.arange(len(traces))
-    w = 0.115
+    w = 0.102
 
     # Panel (a): NetLSR%
     for idx, p in enumerate(pols):
@@ -165,29 +166,29 @@ def make_fig2():
     ax1.set_xticklabels(tlabels, fontsize=7.4)
     ax1.set_ylabel("Net Latency Savings Ratio, NetLSR (%)")
     ax1.set_title("(a) 2-Tier NVMe NetLSR across 4 Production Traces")
-    ax1.legend(loc="lower right", ncol=2, fontsize=6.4, frameon=True, framealpha=0.95)
+    ax1.legend(loc="lower right", ncol=2, fontsize=6.1, frameon=True, framealpha=0.95)
 
-    # Panel (b): Normalized SSD Write Volume (relative to Blind-PC+PC = 100%)
-    wr_pols = ["Blind-PC+PC", "FreqGate-LRU", "Sym-Landlord", "ContigSplit-LRU", "ContigSplit-APL"]
-    w2 = 0.155
+    # Panel (b): Exact Normalized Logical SSD Write Volume (using exact integer t2_wr!)
+    wr_pols = ["Blind-PC+PC", "FreqGate-LRU", "Sym-Landlord", "DepthGate-LRU", "ContigSplit-LRU", "ContigSplit-APL"]
+    w2 = 0.132
     for idx, p in enumerate(wr_pols):
         vals = []
         for tr in traces:
-            bwr = max(1e-9, float(get_row(tr, "Blind-PC+PC")["t2_wr_m"]))
-            vals.append(100.0 * float(get_row(tr, p)["t2_wr_m"]) / bwr)
+            bwr = max(1, int(get_row(tr, "Blind-PC+PC")["t2_wr"]))
+            vals.append(100.0 * int(get_row(tr, p)["t2_wr"]) / bwr)
         offset = (idx - (len(wr_pols) - 1) / 2.0) * w2
         bars = ax2.bar(x + offset, vals, w2, color=C[p], label=short[p])
         if p == "ContigSplit-APL":
             for rect, v in zip(bars, vals):
-                ax2.text(rect.get_x() + rect.get_width()/2 + 0.03, v + 2.5, f"{v:.1f}%",
-                         ha="center", va="bottom", fontsize=6.4, fontweight="bold", color="#006d2c")
+                ax2.text(rect.get_x() + rect.get_width()/2 + 0.04, v + 2.5, f"{v:.1f}%",
+                         ha="center", va="bottom", fontsize=6.2, fontweight="bold", color="#006d2c")
     ax2.axhline(100, color="#d62728", lw=0.8, ls=":")
     ax2.set_xticks(x)
     ax2.set_xticklabels(tlabels, fontsize=7.4)
-    ax2.set_ylim(0, 146)
-    ax2.set_ylabel("SSD Writes (% of Blind-PC+PC)")
-    ax2.set_title("(b) NVMe SSD Write Volume (Endurance Gain)")
-    ax2.legend(loc="upper center", ncol=3, fontsize=6.3, frameon=True, framealpha=0.95)
+    ax2.set_ylim(0, 148)
+    ax2.set_ylabel("Logical SSD Writes (% of Blind-PC+PC)")
+    ax2.set_title("(b) Exact Logical NVMe Write Volume")
+    ax2.legend(loc="upper center", ncol=3, fontsize=6.0, frameon=True, framealpha=0.95)
 
     fig.tight_layout(w_pad=1.4)
     fig.savefig(FIG / "fig2_4trace_2tier.pdf", bbox_inches="tight")
@@ -230,7 +231,7 @@ def make_fig3():
     ax1.set_title("(a) 3-Tier (HBM+RDMA+NVMe) NetLSR")
     ax1.legend(loc="lower right", fontsize=6.7, frameon=True, framealpha=0.92)
 
-    # Panel (b): Endurance-Latency Pareto Frontier on Mooncake-Tool NVMe
+    # Panel (b): Write-Latency Sweep on Mooncake-Tool NVMe (exact integer t2_wr / 1000!)
     sr_rows = [r for r in pareto if r["policy"] == "ContigSplit-SR-LL"]
     ap_rows = [r for r in pareto if r["policy"] == "ContigSplit-APL"]
     blind_mt = next(r for r in mc2 if r["trace"] == "Mooncake-Tool" and r["mode"] == "CopyKeep"
@@ -238,19 +239,27 @@ def make_fig3():
     sym_mt = next(r for r in mc2 if r["trace"] == "Mooncake-Tool" and r["mode"] == "CopyKeep"
                   and "NVMe" in r["tier"] and r["policy"] == "Sym-Landlord")
 
-    ax2.plot([float(r["t2_wr_m"]) * 1000 for r in sr_rows], [float(r["lsr_ovl"]) for r in sr_rows],
-             "o-", color="#1f77b4", lw=1.7, ms=4.5, label="ContigSplit-SR-LL (sweep $\\lambda_w$)")
-    ax2.plot([float(r["t2_wr_m"]) * 1000 for r in ap_rows], [float(r["lsr_ovl"]) for r in ap_rows],
-             "s-", color="#006d2c", lw=1.7, ms=4.5, label="ContigSplit-APL (sweep $\\lambda_w$)")
-    ax2.scatter([float(blind_mt["t2_wr_m"]) * 1000], [float(blind_mt["lsr_ovl"])],
+    ax2.plot([int(r["t2_wr"]) / 1000.0 for r in sr_rows], [float(r["lsr_ovl"]) for r in sr_rows],
+             "o-", color="#1f77b4", lw=1.6, ms=4.2, label="ContigSplit-SR-LL (sweep $\\lambda_w$)")
+    ax2.plot([int(r["t2_wr"]) / 1000.0 for r in ap_rows], [float(r["lsr_ovl"]) for r in ap_rows],
+             "s-", color="#006d2c", lw=1.6, ms=4.2, label="ContigSplit-APL (sweep $\\lambda_w$)")
+    # Highlight non-dominated APL point (lambda_w=0: 20.1K wr, 24.50% OvlLSR > Sym-Landlord 23.29%!)
+    ap_best = max(ap_rows, key=lambda r: float(r["lsr_ovl"]))
+    ax2.scatter([int(ap_best["t2_wr"]) / 1000.0], [float(ap_best["lsr_ovl"])],
+                marker="*", s=110, color="#006d2c", edgecolor="black", lw=0.6, zorder=6)
+    ax2.annotate(f"APL ($\\lambda_w$=0): {float(ap_best['lsr_ovl']):.2f}%\n({int(ap_best['t2_wr'])/1000:.1f}K wr, dominates Sym-LL)",
+                 xy=(int(ap_best["t2_wr"]) / 1000.0, float(ap_best["lsr_ovl"])),
+                 xytext=(48, 24.0), arrowprops=dict(arrowstyle="->", color="#006d2c", lw=0.9),
+                 fontsize=6.0, fontweight="bold", color="#006d2c")
+    ax2.scatter([int(blind_mt["t2_wr"]) / 1000.0], [float(blind_mt["lsr_ovl"])],
                 marker="X", s=65, color="#d62728", zorder=5, label="Blind-PC+PC")
-    ax2.scatter([float(sym_mt["t2_wr_m"]) * 1000], [float(sym_mt["lsr_ovl"])],
+    ax2.scatter([int(sym_mt["t2_wr"]) / 1000.0], [float(sym_mt["lsr_ovl"])],
                 marker="D", s=45, color="#9467bd", zorder=5, label="Sym-Landlord")
-    ax2.set_xlabel("NVMe SSD Writes (Thousand Blocks)")
+    ax2.set_xlabel("Logical NVMe Writes (Thousand Blocks)")
     ax2.set_ylabel("Overlap Savings, OvlLSR (%)")
-    ax2.set_ylim(0, 27.5)
-    ax2.set_title("(b) Endurance–Latency Pareto (MC-Tool NVMe)")
-    ax2.legend(loc="center right", bbox_to_anchor=(0.98, 0.48), fontsize=6.5, frameon=True, framealpha=0.95)
+    ax2.set_ylim(0, 28.0)
+    ax2.set_title("(b) Write–Latency Sweep (MC-Tool NVMe)")
+    ax2.legend(loc="center right", bbox_to_anchor=(0.98, 0.45), fontsize=6.4, frameon=True, framealpha=0.95)
 
     fig.tight_layout(w_pad=2.1)
     fig.savefig(FIG / "fig3_3tier_pareto.pdf", bbox_inches="tight")
@@ -271,7 +280,7 @@ def make_fig4():
     sw = [r for r in hw1["parallel_split_sweep"] if r["d_star"] <= 2048]
     ds = [r["d_star"] for r in sw]
     ax1.plot(ds, [r["wall_ttft_ms"] for r in sw], "o-", color="#006d2c", lw=2.0, ms=4.8,
-             label="End-to-End Parallel Split TTFT")
+             label="Parallel Split (Restore + 28L GPU)")
     ax1.plot(ds, [r["gpu_branch_ms"] for r in sw], "s--", color="#1f77b4", lw=1.3, ms=3.8,
              label="GPU Shallow Recompute [0, d*)")
     ax1.plot(ds, [r["io_branch_ms"] for r in sw], "^:", color="#d62728", lw=1.3, ms=3.8,
@@ -289,7 +298,7 @@ def make_fig4():
         bbox=dict(boxstyle="round,pad=0.22", fc="white", ec="#006d2c", alpha=0.9),
     )
     ax1.set_xlabel(r"Contiguous Split Depth $d^*$ (tokens, $L=8192$, 470 MB KV)")
-    ax1.set_ylabel("Wall-Clock TTFT (ms)")
+    ax1.set_ylabel("Restore + 28-Layer GPU (ms)")
     ax1.set_title("(a) Real RTX 5060 + Cold Samsung NVMe (Qwen2.5-7B)")
     ax1.legend(loc="upper left", fontsize=6.4, frameon=True, framealpha=0.92)
 
@@ -341,7 +350,7 @@ def make_fig5():
         ax1.plot([float(r["rate"]) for r in sub], [float(r["med_p99_s"]) for r in sub],
                  marker=mk[p], color=C[p], lw=1.5, ms=4, label=short[p])
     ax1.axhline(5.0, color="black", lw=0.9, ls="--", alpha=0.6)
-    ax1.text(0.84, 3.6, "Collapse (5s)", fontsize=6.4, color="black")
+    ax1.text(0.84, 3.6, "SLA (5s)", fontsize=6.4, color="black")
     ax1.set_yscale("log")
     ax1.set_xlabel(r"Base Session Rate $\lambda_{\mathrm{session}}$ (/s)")
     ax1.set_ylabel("Median P99 TTFT (s)")
@@ -365,7 +374,7 @@ def make_fig5():
                  marker=mk[p], color=C[p], lw=1.5, ms=4, label=short[p])
     ax3.set_xlabel(r"Base Session Rate $\lambda_{\mathrm{session}}$ (/s)")
     ax3.set_ylabel("SSD Writes (K blocks / 120s)")
-    ax3.set_title("(c) Closed-Loop SSD Wear")
+    ax3.set_title("(c) Closed-Loop Logical Writes")
 
     fig.tight_layout(w_pad=1.1)
     fig.savefig(FIG / "fig5_closed_loop_crn.pdf", bbox_inches="tight")

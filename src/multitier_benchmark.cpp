@@ -463,6 +463,7 @@ std::string p2name(Pol2 p) {
 struct Row2 {
     std::string trace, tier, mode, policy;
     double lsr_add, net_lsr, lsr_ovl, hbm_hit, t2_hit, t2_wr_m, t2_rd_m, turn_p99, ovl_p99;
+    int64_t t2_wr, t2_rd;
 };
 
 template <typename NextFn>
@@ -727,26 +728,24 @@ Row2 run_2tier(const std::string& tname, const std::string& tier, bool copy_keep
             }
         }
 
-        // 4. Insert / touch current request blocks in HBM (root-to-leaf order so prefix-closed HBM always has parent!)
+        // 4. Insert / touch current request blocks in HBM (using TRUE hit2_flag[i] service-source snapshot!)
         double r_hat = std::clamp(p_new / std::max(0.05, p_ver), r_min, 1.0);
         for (int i = 0; i < L; ++i) {
             uint64_t bid = blks[i];
             uint64_t pbid = (i == 0) ? 0 : blks[i - 1];
             double c = A + B * i;
             int32_t p1 = s1[i];
-            int32_t p2 = (eff_C2 > 0 && p1 == -1) ? t2.find(bid) : -1;
-            bool was_t2 = (p2 != -1);
+            bool was_t2 = (hit2_flag[i] != 0);
+            int32_t p2 = (was_t2 && eff_C2 > 0) ? t2.find(bid) : -1;
             bool in_gh = (p1 == -1 && !was_t2 &&
                           (pol == Pol2::CONTIGSPLIT_APL || pol == Pol2::SPLITTIER_GT_APL) &&
                           ghost.contains(bid));
             uint16_t prev_h = 0;
-            if (was_t2) {
+            if (was_t2 && p2 != -1) {
                 prev_h = t2.pool[p2].hit_cnt + 1;
                 if (!copy_keep) {
-                    // Exclusive mode: remove from T2 on read!
                     if (!pc2 || t2.pool[p2].child_cnt == 0) t2.remove_slot(p2);
                 } else {
-                    // Copy-Keep mode: keep immutable copy on T2 & touch its recency/credit!
                     double w2 = (pol == Pol2::SYM_LANDLORD) ? c : std::max(1.0, c - tau_r);
                     t2.touch_existing(p2, w2);
                 }
@@ -793,7 +792,7 @@ Row2 run_2tier(const std::string& tname, const std::string& tier, bool copy_keep
             h2_tot / std::max(1.0, tot_b) * 100.0,
             static_cast<double>(wr2) / 1e6,
             static_cast<double>(rd2) / 1e6,
-            p99(turn_add), p99(turn_ovl)};
+            p99(turn_add), p99(turn_ovl), wr2, rd2};
 }
 
 // ============================================================================
@@ -822,6 +821,7 @@ std::string p3name(Pol3 p) {
 struct Row3 {
     std::string trace, policy;
     double lsr_add, net_lsr, h1_pct, h2_pct, h3_pct, t2_wr_m, t3_wr_m, turn_p99;
+    int64_t t2_wr, t3_wr;
 };
 
 template <typename NextFn>
@@ -1004,28 +1004,30 @@ Row3 run_3tier(const std::string& tname, int C1, int C2, int C3,
             h3_tot / std::max(1.0, tot_b) * 100.0,
             static_cast<double>(wr2) / 1e6,
             static_cast<double>(wr3) / 1e6,
-            p99(turn_add)};
+            p99(turn_add), wr2, wr3};
 }
 
 void write_csv2(const std::string& path, const std::vector<Row2>& rows) {
     std::ofstream f(path);
-    f << "trace,tier,mode,policy,lsr_add,net_lsr,lsr_ovl,hbm_hit,t2_hit,t2_wr_m,t2_rd_m,turn_p99,ovl_p99\n";
+    f << "trace,tier,mode,policy,lsr_add,net_lsr,lsr_ovl,hbm_hit,t2_hit,t2_wr_m,t2_rd_m,turn_p99,ovl_p99,t2_wr,t2_rd\n";
     for (const auto& r : rows) {
         f << r.trace << ",\"" << r.tier << "\"," << r.mode << "," << r.policy << ","
           << std::fixed << std::setprecision(2)
           << r.lsr_add << "," << r.net_lsr << "," << r.lsr_ovl << ","
           << r.hbm_hit << "," << r.t2_hit << "," << r.t2_wr_m << "," << r.t2_rd_m << ","
-          << std::setprecision(0) << r.turn_p99 << "," << r.ovl_p99 << "\n";
+          << std::setprecision(0) << r.turn_p99 << "," << r.ovl_p99 << ","
+          << r.t2_wr << "," << r.t2_rd << "\n";
     }
 }
 
 void write_csv3(const std::string& path, const std::vector<Row3>& rows) {
     std::ofstream f(path);
-    f << "trace,policy,lsr_add,net_lsr,h1_pct,h2_pct,h3_pct,t2_wr_m,t3_wr_m,turn_p99\n";
+    f << "trace,policy,lsr_add,net_lsr,h1_pct,h2_pct,h3_pct,t2_wr_m,t3_wr_m,turn_p99,t2_wr,t3_wr\n";
     for (const auto& r : rows) {
         f << r.trace << "," << r.policy << "," << std::fixed << std::setprecision(2)
           << r.lsr_add << "," << r.net_lsr << "," << r.h1_pct << "," << r.h2_pct << "," << r.h3_pct << ","
-          << r.t2_wr_m << "," << r.t3_wr_m << "," << std::setprecision(0) << r.turn_p99 << "\n";
+          << r.t2_wr_m << "," << r.t3_wr_m << "," << std::setprecision(0) << r.turn_p99 << ","
+          << r.t2_wr << "," << r.t3_wr << "\n";
     }
 }
 

@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <deque>
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -14,24 +15,29 @@
 // ============================================================================
 // Paper B Closed-Loop True-CRN Two-Resource (GPU + Shared NVMe) Queueing Study
 //
-// Design guarantees (100% True-CRN, zero RNG coupling across policies):
-//   1. Separate RNG streams pre-generate the entire workload trace (piecewise-rate
-//      session arrivals across burst boundaries, session classes, turn counts J,
-//      prefix lengths, and J-1 per-turn think times Z_{s,j}) per (workload, rate, seed).
+// Strict Event-Accurate & True-CRN Guarantees:
+//   1. Separate RNG streams pre-generate piecewise-rate session arrivals across
+//      burst boundaries, session classes, turn counts J, prefix lengths, and
+//      J-1 per-turn think times Z_{s,j} per (workload, rate, seed).
 //   2. The EXACT SAME const PreGenTrace is replayed through all 6 policies.
-//   3. Models TWO physical resources: 1 GPU prefill engine + 1 shared NVMe SSD channel
-//      (reads + background writes contend for NVMe bandwidth; ContigSplit runs shallow
-//      GPU recompute [h1, s2) in PARALLEL with deep contiguous NVMe read [s2, e2)!).
+//   3. Event-accurate residency timing: HBM & Tier-2 lookups occur at actual
+//      service start t_start >= t_arr (NOT arrival time while an earlier turn
+//      is still running on GPU!), Tier-2 blocks become readable ONLY once their
+//      async NVMe write completes (ready_t <= t_start), and HBM evictions/updates
+//      commit at t_done.
+//   4. Exact in-window completion accounting: throughput counts ONLY turns with
+//      t_done <= horizon_s (120s); post-horizon completions are reported as
+//      censored_pct (never counted in in-window throughput!).
 // ============================================================================
 
 struct PreGenSession {
     int id = 0;
     double arrival_t = 0.0;
-    int J = 1;                  // number of turns
-    int L0 = 64;                // initial shared/base context blocks
-    int delta = 8;              // new blocks per turn
-    uint64_t root_salt = 1;     // unique prefix chain salt
-    std::vector<double> think;  // size J-1 (only between adjacent turns; session exits after turn J!)
+    int J = 1;
+    int L0 = 64;
+    int delta = 8;
+    uint64_t root_salt = 1;
+    std::vector<double> think; // size J-1 (session exits immediately after turn J)
 };
 
 struct PreGenTrace {
@@ -39,7 +45,6 @@ struct PreGenTrace {
     double horizon_s = 120.0;
 };
 
-// Exact piecewise-rate Poisson arrival generator across burst [burst_s, burst_e]
 PreGenTrace generate_trace(bool hetero, double base_rate, uint64_t seed) {
     PreGenTrace tr;
     tr.horizon_s = 120.0;
@@ -62,7 +67,6 @@ PreGenTrace generate_trace(bool hetero, double base_rate, uint64_t seed) {
     double t = 0.0;
     int sid = 0;
     while (t < tr.horizon_s) {
-        // Exact piecewise exponential advancement (memoryless restart at rate boundaries!)
         double rem_u = -std::log(std::max(1e-12, 1.0 - U(rng_arr)));
         while (t < tr.horizon_s) {
             double lam = rate_at(t);
@@ -84,12 +88,10 @@ PreGenTrace generate_trace(bool hetero, double base_rate, uint64_t seed) {
         s.root_salt = static_cast<uint64_t>(s.id + 1) * 100000ULL;
 
         if (!hetero) {
-            // Homogeneous long-context multi-turn agent sessions (L = 112..144 blocks -> deep!)
-            s.J = 4 + static_cast<int>(rng_sess() % 3); // 4..6 turns
-            s.L0 = 104 + static_cast<int>(rng_sess() % 25); // 104..128 blocks
+            s.J = 4 + static_cast<int>(rng_sess() % 3);
+            s.L0 = 104 + static_cast<int>(rng_sess() % 25);
             s.delta = 6;
         } else {
-            // Heterogeneous mix: 65% short shallow chats (L0=16..32, J=3..4) + 35% deep agents (L0=112..144, J=5..7)
             if (U(rng_sess) < 0.65) {
                 s.J = 3 + static_cast<int>(rng_sess() % 2);
                 s.L0 = 16 + static_cast<int>(rng_sess() % 17);
@@ -101,7 +103,7 @@ PreGenTrace generate_trace(bool hetero, double base_rate, uint64_t seed) {
             }
         }
         s.think.resize(std::max(0, s.J - 1));
-        std::exponential_distribution<double> exp_z(1.0 / 3.0); // mean think time Z = 3.0s
+        std::exponential_distribution<double> exp_z(1.0 / 3.0);
         for (int j = 0; j < s.J - 1; ++j) {
             s.think[j] = std::clamp(exp_z(rng_think), 0.2, 15.0);
         }
@@ -110,7 +112,6 @@ PreGenTrace generate_trace(bool hetero, double base_rate, uint64_t seed) {
     return tr;
 }
 
-// Compact exact Prefix-Closed / Gap-Tolerant cache for closed-loop sim (cap <= 4096)
 struct SimCache {
     int cap;
     bool use_lru, pc;
@@ -121,6 +122,7 @@ struct SimCache {
         uint64_t bid, pbid;
         int depth, child_cnt;
         double key;
+        double ready_t; // Time when block write completes and becomes readable!
         int64_t last_t;
         int pin_req;
         uint16_t hits;
@@ -132,6 +134,11 @@ struct SimCache {
         m.reserve(c * 2 + 16);
     }
     bool contains(uint64_t b) const { return cap > 0 && m.count(b) > 0; }
+    bool readable_at(uint64_t b, double t_now) const {
+        if (cap <= 0) return false;
+        auto it = m.find(b);
+        return (it != m.end() && it->second.ready_t <= t_now + 1e-12);
+    }
     void pin(uint64_t b, int ri) { auto it = m.find(b); if (it != m.end()) it->second.pin_req = ri; }
     void touch(uint64_t b, double w) {
         auto it = m.find(b);
@@ -140,12 +147,12 @@ struct SimCache {
         it->second.last_t = ++tick;
         it->second.key = L_clock + w;
     }
-    bool insert(uint64_t b, uint64_t pb, int d, double w, uint16_t h, uint8_t u, int ri) {
+    bool insert(uint64_t b, uint64_t pb, int d, double w, uint16_t h, uint8_t u, int ri, double ready_t = 0.0) {
         if (cap <= 0 || static_cast<int>(m.size()) >= cap) return false;
         if (m.count(b)) { touch(b, w); return true; }
         if (pc && pb != 0 && !m.count(pb)) return false;
         if (pc && pb != 0) m[pb].child_cnt++;
-        m[b] = {b, pb, d, 0, L_clock + w, ++tick, ri, h, u};
+        m[b] = {b, pb, d, 0, L_clock + w, ready_t, ++tick, ri, h, u};
         return true;
     }
     struct Ev { uint64_t bid, pbid; int depth; uint16_t hits; uint8_t unv; };
@@ -193,19 +200,15 @@ std::string cpname(CPol p) {
 }
 
 struct SimOut {
-    double p99_ttft = 0.0, mean_ttft = 0.0, throughput_tps = 0.0, ssd_wr_k = 0.0;
-    bool collapsed = false;
+    double p99_ttft = 0.0, mean_ttft = 0.0, tput_in_win = 0.0, censored_pct = 0.0, ssd_wr_k = 0.0;
+    bool exceeded_sla = false;
 };
 
 SimOut run_closed_loop(const PreGenTrace& tr, CPol pol) {
-    // Hardware calibration (64-token blocks, H100/70B + shared NVMe SSD):
-    //   alpha = 10, beta = 1, unit = 3e-5 s (d=0: 0.3 ms/blk, d=128: 4.14 ms/blk; full 128-blk = 282 ms)
-    //   tau_r = 60 (1.8 ms/blk NVMe read), tau_w = 20 (0.6 ms/blk NVMe write on shared SSD channel)
-    //   HBM C1 = 768 blocks (~49K tokens active KV), Tier-2 NVMe C2 = 6144 blocks (8x HBM, Copy-Keep!)
     const int C1 = 768, C2 = (pol == CPol::NO_T2) ? 0 : 6144;
     const double A = 10.0, B = 1.0, tau_r = 60.0, tau_w = 20.0;
-    const double U = 3.0e-5; // seconds per cost unit
-    const double COLLAPSE_TTFT = 5.0; // seconds
+    const double U = 3.0e-5;
+    const double SLA_THRESH = 5.0;
 
     bool pc1 = (pol == CPol::NO_T2 || pol == CPol::BLIND_PC_PC || pol == CPol::CONTIG_LRU || pol == CPol::CONTIG_APL);
     bool pc2 = (pol == CPol::BLIND_PC_PC);
@@ -218,61 +221,98 @@ SimOut run_closed_loop(const PreGenTrace& tr, CPol pol) {
     double p_new = 0.5, p_ver = 0.9;
     const double eta = 1.0 / 256.0, r_min = 0.08, M_max = 2.0;
 
+    // Event-driven discrete-event simulation:
+    //   Arrivals (t <= horizon_s) enter FIFO wait_q.
+    //   The single GPU engine starts serving wait_q.front() ONLY when engine_busy == false!
+    //   At service start t_start: lookup HBM + readable Tier-2 (ready_t <= t_start), pin HBM, compute t_done.
+    //   At service completion t_done: commit HBM eviction/insertion & schedule async Tier-2 writes (ready at nvme_free),
+    //   then schedule next turn (if t_done + think <= horizon_s) and immediately dispatch next waiting request!
+    enum EvType { EV_ARRIVE = 0, EV_COMPLETE = 1 };
     struct Event {
         double t;
+        EvType type;
         int sid, turn;
-        bool operator>(const Event& o) const { return t > o.t; }
+        bool operator>(const Event& o) const {
+            if (std::abs(t - o.t) > 1e-12) return t > o.t;
+            return type > o.type; // process completions before new arrivals at exact ties? Actually EV_ARRIVE < EV_COMPLETE or vice versa
+        }
     };
-    std::priority_queue<Event, std::vector<Event>, std::greater<Event>> pq;
-    for (const auto& s : tr.sessions) pq.push({s.arrival_t, s.id, 0});
+    struct PendingReq { double t_arr; int sid, turn; };
 
-    double gpu_free = 0.0, nvme_free = 0.0;
-    int64_t total_wr = 0, completed_turns = 0;
+    std::priority_queue<Event, std::vector<Event>, std::greater<Event>> pq;
+    for (const auto& s : tr.sessions) pq.push({s.arrival_t, EV_ARRIVE, s.id, 0});
+
+    std::deque<PendingReq> wait_q;
+    bool engine_busy = false;
+    double nvme_free = 0.0;
+
+    // Active in-flight turn state (committed at EV_COMPLETE!)
+    struct ActiveTurn {
+        double t_arr = 0.0, t_start = 0.0, t_done = 0.0;
+        int sid = -1, turn = 0, ri = 0, L = 0;
+        std::vector<uint64_t> blks;
+        std::vector<uint8_t> in1, used_t2;
+    } active;
+
+    int64_t total_wr = 0, arrived_turns = 0, completed_in_win = 0;
     std::vector<double> ttfts;
     ttfts.reserve(tr.sessions.size() * 6);
     std::vector<SimCache::Ev> ev1, ev2;
+    int ri_counter = 0;
 
-    int ri = 0;
-    while (!pq.empty()) {
-        Event ev = pq.top(); pq.pop();
-        if (ev.t > tr.horizon_s) break;
-        const auto& s = tr.sessions[ev.sid];
-        ri++;
+    auto dispatch_next = [&](double t_now) {
+        if (engine_busy || wait_q.empty()) return;
+        PendingReq req = wait_q.front();
+        wait_q.pop_front();
+        engine_busy = true;
 
-        int L = s.L0 + ev.turn * s.delta;
-        if (L > C1) L = C1;
-        std::vector<uint64_t> blks(L);
-        for (int i = 0; i < L; ++i) blks[i] = s.root_salt + static_cast<uint64_t>(i) + 1ULL;
+        const auto& s = tr.sessions[req.sid];
+        ri_counter++;
+        int L = std::min(C1, s.L0 + req.turn * s.delta);
 
-        // 1. HBM lookup
-        int h1_prefix = 0, h1_in = 0;
+        active.t_arr = req.t_arr;
+        active.t_start = t_now;
+        active.sid = req.sid;
+        active.turn = req.turn;
+        active.ri = ri_counter;
+        active.L = L;
+        active.blks.resize(L);
+        for (int i = 0; i < L; ++i) active.blks[i] = s.root_salt + static_cast<uint64_t>(i) + 1ULL;
+        active.in1.assign(L, 0);
+        active.used_t2.assign(L, 0);
+
+        // 1. Lookup HBM at ACTUAL service start t_start (prior turn already completed!)
+        int h1_prefix = 0;
         bool broken = false;
-        std::vector<uint8_t> in1(L, 0);
         for (int i = 0; i < L; ++i) {
-            if (t1.contains(blks[i])) {
-                in1[i] = 1; h1_in++; t1.pin(blks[i], ri);
+            if (t1.contains(active.blks[i])) {
+                active.in1[i] = 1;
+                t1.pin(active.blks[i], active.ri);
                 if (!pc1 || !broken) h1_prefix++;
             } else {
                 broken = true;
             }
         }
 
-        // 2. Service time on GPU + Shared NVMe Channel
+        // 2. Lookup Tier-2 (ONLY blocks with ready_t <= t_start are readable!)
         double comp_pre = 0.0, io_seg = 0.0, comp_post = 0.0;
         if (pol == CPol::NO_T2) {
             for (int i = h1_prefix; i < L; ++i) comp_pre += A + B * i;
         } else if (pol == CPol::BLIND_PC_PC) {
             bool t2b = false;
             for (int i = h1_prefix; i < L; ++i) {
-                if (!t2b && t2.contains(blks[i])) io_seg += tau_r;
-                else { t2b = true; comp_post += A + B * i; }
+                if (!t2b && t2.readable_at(active.blks[i], t_now)) {
+                    active.used_t2[i] = 1; io_seg += tau_r;
+                } else {
+                    t2b = true; comp_post += A + B * i;
+                }
             }
         } else if (contig_t2) {
             int best_s = L, best_e = L, cur_s = -1;
             double best_g = 0.0, cur_g = 0.0;
             for (int i = h1_prefix; i < L; ++i) {
                 double c = A + B * i;
-                if (c > tau_r && t2.contains(blks[i])) {
+                if (c > tau_r && t2.readable_at(active.blks[i], t_now)) {
                     if (cur_s == -1) { cur_s = i; cur_g = 0.0; }
                     cur_g += (c - tau_r);
                     if (cur_g > best_g) { best_g = cur_g; best_s = cur_s; best_e = i + 1; }
@@ -280,160 +320,188 @@ SimOut run_closed_loop(const PreGenTrace& tr, CPol pol) {
             }
             if (best_g > 0.0) {
                 for (int i = h1_prefix; i < best_s; ++i) comp_pre += A + B * i;
-                for (int i = best_s; i < best_e; ++i) io_seg += tau_r;
+                for (int i = best_s; i < best_e; ++i) { active.used_t2[i] = 1; io_seg += tau_r; }
                 for (int i = best_e; i < L; ++i) comp_post += A + B * i;
             } else {
                 for (int i = h1_prefix; i < L; ++i) comp_pre += A + B * i;
             }
         } else {
-            // Gap-tolerant (FreqGate / Sym-LL)
             for (int i = 0; i < L; ++i) {
-                if (in1[i]) continue;
+                if (active.in1[i]) continue;
                 double c = A + B * i;
-                if (t2.contains(blks[i]) && tau_r < c) io_seg += tau_r;
-                else comp_pre += c;
+                if (t2.readable_at(active.blks[i], t_now) && tau_r < c) {
+                    active.used_t2[i] = 1; io_seg += tau_r;
+                } else {
+                    comp_pre += c;
+                }
             }
         }
 
-        double t_done = ev.t;
+        // 3. Compute exact completion time on GPU + Shared NVMe channel
+        double t_done = t_now;
         if (pol == CPol::BLIND_PC_PC) {
-            // Sequential: NVMe read FIRST, then GPU compute!
-            double t_io_end = ev.t;
+            double t_io_end = t_now;
             if (io_seg > 0.0) {
-                t_io_end = std::max(ev.t, nvme_free) + io_seg * U;
+                t_io_end = std::max(t_now, nvme_free) + io_seg * U;
                 nvme_free = t_io_end;
             }
-            t_done = std::max(t_io_end, gpu_free) + (comp_pre + comp_post) * U + 0.002;
-            gpu_free = t_done;
+            t_done = t_io_end + (comp_pre + comp_post) * U + 0.002;
         } else {
-            // Parallel GPU pre-compute || NVMe deep read, then GPU post-compute!
-            double t_gpu_pre = ev.t;
-            if (comp_pre > 0.0) {
-                t_gpu_pre = std::max(ev.t, gpu_free) + comp_pre * U;
-                gpu_free = t_gpu_pre;
-            }
-            double t_io_end = ev.t;
+            double t_gpu_pre = t_now + comp_pre * U;
+            double t_io_end = t_now;
             if (io_seg > 0.0) {
-                t_io_end = std::max(ev.t, nvme_free) + io_seg * U;
+                t_io_end = std::max(t_now, nvme_free) + io_seg * U;
                 nvme_free = t_io_end;
             }
             double t_sync = std::max(t_gpu_pre, t_io_end);
-            t_done = std::max(t_sync, gpu_free) + comp_post * U + 0.002;
-            gpu_free = t_done;
+            t_done = t_sync + comp_post * U + 0.002;
         }
+        active.t_done = t_done;
+        pq.push({t_done, EV_COMPLETE, req.sid, req.turn});
+    };
 
-        // 3. HBM eviction & Tier-2 write admission (Copy-Keep SSD!)
-        int need1 = (static_cast<int>(t1.m.size()) + (L - h1_in)) - C1;
-        int64_t req_wr = 0;
-        if (need1 > 0) {
-            t1.evict_n(need1, ri, ev1);
-            if (pol == CPol::CONTIG_APL) {
-                for (const auto& e : ev1) {
-                    double reused = (e.hits >= 1) ? 1.0 : 0.0;
-                    if (e.unv) p_new = (1.0 - eta) * p_new + eta * reused;
-                    else p_ver = (1.0 - eta) * p_ver + eta * reused;
-                    ghost[e.bid] = 1;
-                }
-            }
-            if (C2 > 0) {
-                double r_hat = std::clamp(p_new / std::max(0.05, p_ver), r_min, 1.0);
-                if (pc2) {
-                    std::sort(ev1.begin(), ev1.end(), [](const auto& a, const auto& b) { return a.depth < b.depth; });
+    while (!pq.empty()) {
+        Event ev = pq.top();
+        pq.pop();
+
+        if (ev.type == EV_ARRIVE) {
+            if (ev.t > tr.horizon_s) continue;
+            arrived_turns++;
+            wait_q.push_back({ev.t, ev.sid, ev.turn});
+            dispatch_next(ev.t);
+        } else {
+            // EV_COMPLETE at active.t_done!
+            double t_done = ev.t;
+            int L = active.L;
+            int h1_in = 0;
+            for (int i = 0; i < L; ++i) if (active.in1[i]) h1_in++;
+
+            // 1. Evict HBM & issue async Tier-2 writes (visible ONLY at t_wr_ready!)
+            int need1 = (static_cast<int>(t1.m.size()) + (L - h1_in)) - C1;
+            int64_t req_wr = 0;
+            std::vector<uint64_t> written_bids;
+            if (need1 > 0) {
+                t1.evict_n(need1, active.ri, ev1);
+                if (pol == CPol::CONTIG_APL) {
                     for (const auto& e : ev1) {
-                        if (t2.contains(e.bid)) continue;
-                        std::vector<SimCache::Ev> chain;
-                        chain.push_back(e);
-                        uint64_t pb = e.pbid;
-                        while (pb != 0 && !t2.contains(pb)) {
-                            auto it = t1.m.find(pb);
-                            if (it == t1.m.end()) break;
-                            chain.push_back({it->second.bid, it->second.pbid, it->second.depth, it->second.hits, it->second.unv});
-                            pb = it->second.pbid;
+                        double reused = (e.hits >= 1) ? 1.0 : 0.0;
+                        if (e.unv) p_new = (1.0 - eta) * p_new + eta * reused;
+                        else p_ver = (1.0 - eta) * p_ver + eta * reused;
+                        ghost[e.bid] = 1;
+                    }
+                }
+                if (C2 > 0) {
+                    double r_hat = std::clamp(p_new / std::max(0.05, p_ver), r_min, 1.0);
+                    if (pc2) {
+                        std::sort(ev1.begin(), ev1.end(), [](const auto& a, const auto& b) { return a.depth < b.depth; });
+                        for (const auto& e : ev1) {
+                            if (t2.contains(e.bid)) continue;
+                            std::vector<SimCache::Ev> chain;
+                            chain.push_back(e);
+                            uint64_t pb = e.pbid;
+                            while (pb != 0 && !t2.contains(pb)) {
+                                auto it = t1.m.find(pb);
+                                if (it == t1.m.end()) break;
+                                chain.push_back({it->second.bid, it->second.pbid, it->second.depth, it->second.hits, it->second.unv});
+                                pb = it->second.pbid;
+                            }
+                            for (int k = static_cast<int>(chain.size()) - 1; k >= 0; --k) {
+                                if (!t2.contains(chain[k].bid)) {
+                                    int need2 = (static_cast<int>(t2.m.size()) + 1) - C2;
+                                    if (need2 > 0) t2.evict_n(need2, -2, ev2);
+                                    if (t2.insert(chain[k].bid, chain[k].pbid, chain[k].depth, 1.0, chain[k].hits, chain[k].unv, -1, t_done)) {
+                                        written_bids.push_back(chain[k].bid);
+                                        req_wr++;
+                                    }
+                                }
+                            }
                         }
-                        for (int k = static_cast<int>(chain.size()) - 1; k >= 0; --k) {
-                            if (!t2.contains(chain[k].bid)) {
-                                int need2 = (static_cast<int>(t2.m.size()) + 1) - C2;
-                                if (need2 > 0) t2.evict_n(need2, -2, ev2);
-                                if (t2.insert(chain[k].bid, chain[k].pbid, chain[k].depth, 1.0, chain[k].hits, chain[k].unv, -1)) {
+                    } else {
+                        std::vector<SimCache::Ev> off;
+                        for (const auto& e : ev1) {
+                            if (t2.contains(e.bid)) {
+                                double c = A + B * e.depth;
+                                t2.touch(e.bid, (pol == CPol::SYM_LL) ? c : std::max(1.0, c - tau_r));
+                                continue;
+                            }
+                            double c = A + B * e.depth;
+                            bool admit = true;
+                            if (pol == CPol::FREQ_LRU) admit = (e.hits >= 1);
+                            else if (pol == CPol::CONTIG_LRU) admit = (c > tau_r + tau_w);
+                            else if (pol == CPol::CONTIG_APL) {
+                                double pe = (e.hits >= 1 || e.unv == 0) ? std::max(0.5, p_ver) : std::max(0.05, p_new);
+                                admit = (c > tau_r) && (pe * (c - tau_r) > tau_w);
+                            }
+                            if (admit) off.push_back(e);
+                        }
+                        if (!off.empty()) {
+                            int need2 = (static_cast<int>(t2.m.size()) + static_cast<int>(off.size())) - C2;
+                            if (need2 > 0) t2.evict_n(need2, -2, ev2);
+                            for (const auto& e : off) {
+                                double c = A + B * e.depth;
+                                double w2 = (pol == CPol::SYM_LL) ? c : std::max(1.0, c - tau_r);
+                                if (pol == CPol::CONTIG_APL) {
+                                    bool ver = (e.hits >= 1 || e.unv == 0);
+                                    double mult = ver ? std::min(M_max, 1.0 + 0.2 * std::log1p(e.hits)) : r_hat;
+                                    w2 = mult * std::max(1.0, c - tau_r);
+                                }
+                                if (t2.insert(e.bid, e.pbid, e.depth, w2, e.hits, e.unv, -1, t_done)) {
+                                    written_bids.push_back(e.bid);
                                     req_wr++;
                                 }
                             }
                         }
                     }
-                } else {
-                    std::vector<SimCache::Ev> off;
-                    for (const auto& e : ev1) {
-                        if (t2.contains(e.bid)) {
-                            double c = A + B * e.depth;
-                            t2.touch(e.bid, (pol == CPol::SYM_LL) ? c : std::max(1.0, c - tau_r));
-                            continue;
-                        }
-                        double c = A + B * e.depth;
-                        bool admit = true;
-                        if (pol == CPol::FREQ_LRU) admit = (e.hits >= 1);
-                        else if (pol == CPol::CONTIG_LRU) admit = (c > tau_r + tau_w);
-                        else if (pol == CPol::CONTIG_APL) {
-                            double pe = (e.hits >= 1 || e.unv == 0) ? std::max(0.5, p_ver) : std::max(0.05, p_new);
-                            admit = (c > tau_r) && (pe * (c - tau_r) > tau_w);
-                        }
-                        if (admit) off.push_back(e);
-                    }
-                    if (!off.empty()) {
-                        int need2 = (static_cast<int>(t2.m.size()) + static_cast<int>(off.size())) - C2;
-                        if (need2 > 0) t2.evict_n(need2, -2, ev2);
-                        for (const auto& e : off) {
-                            double c = A + B * e.depth;
-                            double w2 = (pol == CPol::SYM_LL) ? c : std::max(1.0, c - tau_r);
-                            if (pol == CPol::CONTIG_APL) {
-                                bool ver = (e.hits >= 1 || e.unv == 0);
-                                double mult = ver ? std::min(M_max, 1.0 + 0.2 * std::log1p(e.hits)) : r_hat;
-                                w2 = mult * std::max(1.0, c - tau_r);
-                            }
-                            if (t2.insert(e.bid, e.pbid, e.depth, w2, e.hits, e.unv, -1)) req_wr++;
-                        }
-                    }
                 }
             }
-        }
-        // Background NVMe writes consume shared NVMe SSD channel bandwidth!
-        if (req_wr > 0) {
-            nvme_free = std::max(nvme_free, t_done) + req_wr * tau_w * U;
-            total_wr += req_wr;
-        }
-
-        // 4. Insert / touch request blocks in HBM
-        double r_hat = std::clamp(p_new / std::max(0.05, p_ver), r_min, 1.0);
-        for (int i = 0; i < L; ++i) {
-            uint64_t bid = blks[i], pbid = (i == 0) ? 0 : blks[i - 1];
-            double c = A + B * i;
-            bool was_t2 = (!in1[i] && C2 > 0 && t2.contains(bid));
-            bool in_gh = (!in1[i] && !was_t2 && pol == CPol::CONTIG_APL && ghost.count(bid) > 0);
-            if (was_t2) {
-                t2.touch(bid, (pol == CPol::SYM_LL) ? c : std::max(1.0, c - tau_r));
-                if (pol == CPol::CONTIG_APL) p_new = (1.0 - eta) * p_new + eta * 1.0;
-            } else if (in_gh) {
-                p_new = (1.0 - eta) * p_new + eta * 1.0;
+            if (req_wr > 0) {
+                nvme_free = std::max(nvme_free, t_done) + req_wr * tau_w * U;
+                for (uint64_t wb : written_bids) {
+                    auto it = t2.m.find(wb);
+                    if (it != t2.m.end()) it->second.ready_t = nvme_free;
+                }
+                if (t_done <= tr.horizon_s) total_wr += req_wr;
             }
-            double w1 = c;
-            if (pol == CPol::CONTIG_APL) {
-                bool ver = in1[i] || was_t2 || in_gh;
-                double mult = ver ? std::min(M_max, 1.2) : r_hat;
-                double pe = ver ? std::max(0.5, p_ver) : std::max(0.05, p_new);
-                double eff1 = was_t2 ? std::min(c, tau_r) : ((c > tau_r && pe * (c - tau_r) > tau_w) ? std::min(c, tau_r + tau_w / pe) : c);
-                w1 = mult * eff1;
+
+            // 2. Insert / touch current turn's blocks in HBM (using TRUE used_t2 snapshot!)
+            double r_hat = std::clamp(p_new / std::max(0.05, p_ver), r_min, 1.0);
+            for (int i = 0; i < L; ++i) {
+                uint64_t bid = active.blks[i], pbid = (i == 0) ? 0 : active.blks[i - 1];
+                double c = A + B * i;
+                bool was_t2 = (active.used_t2[i] != 0);
+                bool in_gh = (!active.in1[i] && !was_t2 && pol == CPol::CONTIG_APL && ghost.count(bid) > 0);
+                if (was_t2 && t2.contains(bid)) {
+                    t2.touch(bid, (pol == CPol::SYM_LL) ? c : std::max(1.0, c - tau_r));
+                    if (pol == CPol::CONTIG_APL) p_new = (1.0 - eta) * p_new + eta * 1.0;
+                } else if (in_gh) {
+                    p_new = (1.0 - eta) * p_new + eta * 1.0;
+                }
+                double w1 = c;
+                if (pol == CPol::CONTIG_APL) {
+                    bool ver = active.in1[i] || was_t2 || in_gh;
+                    double mult = ver ? std::min(M_max, 1.2) : r_hat;
+                    double pe = ver ? std::max(0.5, p_ver) : std::max(0.05, p_new);
+                    double eff1 = was_t2 ? std::min(c, tau_r) : ((c > tau_r && pe * (c - tau_r) > tau_w) ? std::min(c, tau_r + tau_w / pe) : c);
+                    w1 = mult * eff1;
+                }
+                if (!active.in1[i]) t1.insert(bid, pbid, i, w1, was_t2 ? 1 : 0, (was_t2 || in_gh) ? 0 : 1, -1);
+                else { t1.touch(bid, w1); t1.pin(bid, -1); }
             }
-            if (!in1[i]) t1.insert(bid, pbid, i, w1, was_t2 ? 1 : 0, (was_t2 || in_gh) ? 0 : 1, ri);
-            else t1.touch(bid, w1);
-        }
 
-        double ttft = t_done - ev.t;
-        ttfts.push_back(ttft);
-        completed_turns++;
+            // 3. Record exact metrics (in-window completion check!)
+            double ttft = t_done - active.t_arr;
+            ttfts.push_back(ttft);
+            if (t_done <= tr.horizon_s) {
+                completed_in_win++;
+                const auto& s = tr.sessions[active.sid];
+                if (active.turn + 1 < s.J) {
+                    double nxt_t = t_done + s.think[active.turn];
+                    if (nxt_t <= tr.horizon_s) pq.push({nxt_t, EV_ARRIVE, active.sid, active.turn + 1});
+                }
+            }
 
-        // Schedule next turn (only J-1 think times; session exits after turn J-1!)
-        if (ev.turn + 1 < s.J) {
-            double nxt_t = t_done + s.think[ev.turn];
-            if (nxt_t <= tr.horizon_s) pq.push({nxt_t, ev.sid, ev.turn + 1});
+            engine_busy = false;
+            dispatch_next(t_done);
         }
     }
 
@@ -444,9 +512,10 @@ SimOut run_closed_loop(const PreGenTrace& tr, CPol pol) {
         double sum = 0.0; for (double v : ttfts) sum += v;
         out.mean_ttft = sum / ttfts.size();
     }
-    out.throughput_tps = completed_turns / tr.horizon_s;
+    out.tput_in_win = completed_in_win / tr.horizon_s;
+    out.censored_pct = (arrived_turns > 0) ? (100.0 * (arrived_turns - completed_in_win) / arrived_turns) : 0.0;
     out.ssd_wr_k = total_wr / 1000.0;
-    out.collapsed = (out.p99_ttft >= COLLAPSE_TTFT);
+    out.exceeded_sla = (out.p99_ttft >= SLA_THRESH);
     return out;
 }
 
@@ -464,17 +533,16 @@ int main() {
     };
 
     std::ofstream fcsv("results/closed_loop_2tier_crn.csv");
-    fcsv << "workload,rate,policy,collapse_cnt,n_seeds,med_p99_s,mean_ttft_s,throughput_tps,ssd_wr_k\n";
+    fcsv << "workload,rate,policy,collapse_cnt,n_seeds,med_p99_s,mean_ttft_s,throughput_tps,censored_pct,ssd_wr_k\n";
 
     std::cout << std::left << std::setw(17) << "Workload" << std::setw(6) << "Rate"
-              << std::setw(18) << "Policy" << std::right << std::setw(9) << "Collapse"
-              << std::setw(10) << "MedP99(s)" << std::setw(10) << "Mean(s)"
-              << std::setw(10) << "Tput(t/s)" << std::setw(11) << "SSDWr(K)\n";
-    std::cout << std::string(91, '-') << "\n";
+              << std::setw(18) << "Policy" << std::right << std::setw(9) << "SLA>5s"
+              << std::setw(10) << "MedP99(s)" << std::setw(10) << "Tput(t/s)"
+              << std::setw(9) << "Cens%" << std::setw(11) << "SSDWr(K)\n";
+    std::cout << std::string(90, '-') << "\n";
 
     for (const auto& c : cfgs) {
         for (double rate : c.rates) {
-            // Pre-generate 20 independent traces ONCE, pass const& to all 6 policies!
             std::vector<PreGenTrace> traces(N_SEEDS);
             for (int s = 0; s < N_SEEDS; ++s) {
                 traces[s] = generate_trace(c.hetero, rate, 2000 + s);
@@ -487,12 +555,13 @@ int main() {
                 }
                 int col = 0;
                 std::vector<double> p99s;
-                double mean_sum = 0, tput_sum = 0, wr_sum = 0;
+                double mean_sum = 0, tput_sum = 0, cens_sum = 0, wr_sum = 0;
                 for (const auto& r : res) {
-                    if (r.collapsed) col++;
+                    if (r.exceeded_sla) col++;
                     p99s.push_back(r.p99_ttft);
                     mean_sum += r.mean_ttft;
-                    tput_sum += r.throughput_tps;
+                    tput_sum += r.tput_in_win;
+                    cens_sum += r.censored_pct;
                     wr_sum += r.ssd_wr_k;
                 }
                 std::sort(p99s.begin(), p99s.end());
@@ -500,17 +569,18 @@ int main() {
                 fcsv << c.name << "," << std::fixed << std::setprecision(1) << rate << ","
                      << cpname(p) << "," << col << "," << N_SEEDS << ","
                      << std::setprecision(4) << med_p99 << "," << (mean_sum / N_SEEDS) << ","
-                     << std::setprecision(2) << (tput_sum / N_SEEDS) << "," << (wr_sum / N_SEEDS) << "\n";
+                     << std::setprecision(2) << (tput_sum / N_SEEDS) << ","
+                     << (cens_sum / N_SEEDS) << "," << (wr_sum / N_SEEDS) << "\n";
 
                 std::cout << std::left << std::setw(17) << c.name << std::setw(6) << std::fixed << std::setprecision(1) << rate
                           << std::setw(18) << cpname(p) << std::right
                           << std::setw(6) << col << "/" << std::setw(2) << N_SEEDS
                           << std::setprecision(3) << std::setw(10) << med_p99
-                          << std::setw(10) << (mean_sum / N_SEEDS)
                           << std::setprecision(2) << std::setw(10) << (tput_sum / N_SEEDS)
-                          << std::setprecision(1) << std::setw(11) << (wr_sum / N_SEEDS) << "\n";
+                          << std::setprecision(1) << std::setw(9) << (cens_sum / N_SEEDS)
+                          << std::setw(11) << (wr_sum / N_SEEDS) << "\n";
             }
-            std::cout << std::string(91, '-') << "\n";
+            std::cout << std::string(90, '-') << "\n";
         }
     }
     return 0;

@@ -1,46 +1,38 @@
-=== [Theorem 1] Unbounded Negative Utility of Blind Multi-Tier Offloading ===
-tau_r   tau_w   Sim(CK/NoT2)  Thm(CK/NoT2)  Sim(Ex/NoT2)  Thm(Ex/NoT2)  LSR%(Blind-CK)
-20.0000 5.0000  1.3793        1.3793        1.7241        1.7241        -37.9%
-50.0000 12.5000 3.4483        3.4483        4.3103        4.3103        -244.8%
-100.000025.0000 6.8966        6.8966        8.6207        8.6207        -589.7%
-200.000050.0000 13.7931       13.7931       17.2414       17.2414       -1279.3%
-500.0000125.000034.4828       34.4828       43.1034       43.1034       -3348.3%
-  [PASS] Theorem 1 exact closed-form verified to 1e-12!
+=== [Theorem 1] Unbounded Negative Utility of Blind Offloading (State-Machine Check) ===
+tau_r  tau_w  CK-Evict     Thm-CK-Ev    CK-Steady    Ex-Sim       Thm-Ex
+20.00005.0000 1.3828       1.3828       1.3793       1.7241       1.7241
+50.000012.50003.4569       3.4569       3.4483       4.3103       4.3103
+100.000025.00006.9138       6.9138       6.8966       8.6207       8.6207
+200.000050.000013.8276      13.8276      13.7931      17.2414      17.2414
+500.0000125.000034.5690      34.5690      34.4828      43.1034      43.1034
+  [PASS] Theorem 1 state-machine ratios match finite-R & steady-state formulas to 1e-12!
 
-=== [Theorem 2] Uncapped Sym-Landlord vs. Telescoping SplitTier-LL ===
-M=c_D/tr  q     Sym-LL Cost   Split-LL Cost Sim Ratio   Thm Ratio   
-10        6     121200.0000   25200.0000    4.8095      4.8095      
-20        14    282800.0000   25200.0000    11.2222     11.2222     
-40        29    585800.0000   25200.0000    23.2460     23.2460     
-80        59    1191800.0000  25200.0000    47.2937     47.2937     
-160       118   2383600.0000  25200.0000    94.5873     94.5873     
-  [PASS] Theorem 2 exact Omega(c_max / tau_r) separation verified to 1e-9!
+=== [Theorem 2] Uncapped Sym-Landlord vs. Telescoping SplitTier-LL (Single-Object) ===
+k1   M=cD/tr q     Sym-LL Cost   Split-LL Cost Sim Ratio  Thm Ratio
+2    10      4     40400.0000    15100.0000    2.6755     2.6755
+4    10      6     121200.0000   25200.0000    4.8095     4.8095
+4    20      14    282800.0000   25200.0000    11.2222    11.2222
+4    40      29    585800.0000   25200.0000    23.2460    23.2460
+4    80      59    1191800.0000  25200.0000    47.2937    47.2937
+4    160     118   2383600.0000  25200.0000    94.5873    94.5873
+8    40      34    1373600.0000  45400.0000    30.2555    30.2555
+  [PASS] Theorem 2 exact Omega(c_max / tau_r) separation verified across k1 in {2,4,8} to 1e-9!
 
-=== [Theorem 3] Price of Tier-2 Prefix-Closure (Starvation & Write Amp) ===
-  Case 3a (Capacity Starvation k2=10 < L=16, d_r*=10):
-    OPT_PC_PC per-req cost          = 136.0000 (0 profitable T2 hits!)
-    OPT_PC_ContigSplit per-req cost = 121.0000 (100% deep hits, 0 shallow writes, 0 MSA kernels!)
-    Latency Savings Gain            = +11.03 pp (Ratio = 1.1240x)
-  Case 3b (Strict Starvation k2=130 < d_r*+1=135, L=200):
-    OPT_PC_PC cannot store even ONE profitable deep block -> Cost = 20100.0000
-    OPT_PC_ContigSplit fits BOTH deep suffixes            -> Cost = 17955.0000 (Ratio = 1.1195x)
-  [PASS] Theorem 3 verified!
+=== [Theorem 3] Payback Condition, Strict Starvation & Partial-Prefix Tradeoff ===
+  Case 3a (High-tau_w boundary L=3, tau_w=10, R=1): payback=false -> 0 writes, OPT_PC_ContigSplit = OPT_GT_GT = 24.0000
+  Case 3b (Strict Starvation k2=10 <= d_r*+1=11): PC+PC gets 0 profitable reads (136.0000), ContigSplit gets all deep hits (121.0000, ratio=1.1240x)
+  Case 3c (Partial-Prefix Tradeoff L=10, d_r*=1, k2=16): PC+PC steady pin forfeits d={8,9} (34.0000) vs ContigSplit full deep suffix (19.0000, ratio=1.7895x)
+  [PASS] Theorem 3 all three regimes verified!
 
-=== [Theorem 4] Parallel Compute-IO Overlap Minimax Law ===
-  L=128, alpha=10.00, beta=1.00, tau_r=80.00
-  Full-GPU Recompute = 9408.00 | Full-NVMe Load = 10240.00
-  Continuous root d*_ovl = 79.29 | Discrete opt d* = 79
-  Parallel Split TTFT    = 3920.00 (2.40x vs Full-GPU, 2.61x vs Full-NVMe, -61.72% SSD Writes!)
-  [PASS] Theorem 4 closed-form root & strict minimax dominance verified!
+=== [Theorem 4] Parallel Compute-IO Overlap Minimax (Exact Discrete Check) ===
+  Standard (L=128)     d_cont=79.2906  d_int*=79   T_par=3920.0000 (GPU=9408.0000, IO=10240.0000)
+  Edge (L=2,a=1,b=16)  d_cont=1.5151   d_int*=1    T_par=16.0000   (GPU=18.0000, IO=32.0000)
+  Partial-HBM (h=20)   d_cont=81.5855  d_int*=82   T_par=3751.0000 (GPU=9018.0000, IO=8640.0000)
+  [PASS] Theorem 4 argmin_{floor,ceil} matches exact discrete scan to 1e-12!
 
-=== [Theorem 5] Ski-Rental Write Gate vs Static Threshold & Always-Write ===
-m       OPT       AlwaysWr(x)   StaticGt(x)   SkiRental(x)  
-1       1.00      101.00        1.00          1.00          
-10      10.00     10.10         1.00          1.00          
-50      50.00     2.02          1.00          1.00          
-100     100.00    1.01          1.00          2.00          
-101     101.00    1.00          1.00          1.98          
-500     101.00    1.00          4.95          1.98          
-1000    101.00    1.00          9.90          1.98          
-5000    101.00    1.00          49.50         1.98          
-  [PASS] Theorem 5 Ski-Rental worst-case ratio <= 2.00x verified across all m!
+=== [Theorem 5] Ski-Rental Isolated-Block 2-Competitive Bound (Divisible & Non-Divisible) ===
+  v=1.0000, w=100.0000 (r=ceil(w/v)=100, r*v+w=200.0000): max SR/OPT = 2.0000 at m=100 (<= 2.0000)
+  v=0.6000, w=1.0000 (r=ceil(w/v)=2, r*v+w=2.2000): max SR/OPT = 1.8333 at m=2 (<= 2.0000)
+  v=0.3700, w=1.0000 (r=ceil(w/v)=3, r*v+w=2.1100): max SR/OPT = 1.9009 at m=3 (<= 2.0000)
+  v=0.9900, w=1.0000 (r=ceil(w/v)=2, r*v+w=2.9800): max SR/OPT = 1.5051 at m=2 (<= 2.0000)
+  [PASS] Theorem 5 exact Ski-Rental bound <= 2.0000 verified (including v=0.6, w=1.0)!
