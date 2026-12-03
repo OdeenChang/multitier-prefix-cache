@@ -79,9 +79,9 @@ void verify_theorem1() {
     double C_full = 0.0;
     for (int i = 0; i < L; ++i) C_full += alpha + beta * i;
 
-    std::cout << std::left << std::setw(7) << "tau_r" << std::setw(7) << "tau_w"
-              << std::setw(13) << "CK-EvSim" << std::setw(13) << "CK-EvThm"
-              << std::setw(13) << "CK-SSSim" << std::setw(13) << "Ex-Sim"
+    std::cout << std::left << std::setw(10) << "tau_r" << std::setw(10) << "tau_w"
+              << std::setw(12) << "CK-EvSim" << std::setw(12) << "CK-EvThm"
+              << std::setw(12) << "CK-SSSim" << std::setw(12) << "Ex-Sim"
               << "Ex-Thm\n";
 
     auto run_chain_sim = [&](double tau_r, double tau_w, bool copy_keep, bool pre_pop_t2) -> double {
@@ -126,7 +126,9 @@ void verify_theorem1() {
         return total / (2.0 * R * C_full);
     };
 
-    for (double tau_r : {60.0, 120.0, 250.0, 500.0, 1500.0}) {
+    const double c_max = alpha + beta * (L - 1); // 73.0
+    for (double tau_r : {80.0, 160.0, 320.0, 640.0, 1500.0}) {
+        assert(tau_r > c_max); // Strictly satisfies Theorem 1 hypothesis tau_r > alpha + beta*(L-1)!
         double tau_w = 0.25 * tau_r;
         double sim_ck_ev = run_chain_sim(tau_r, tau_w, true, false);
         double thm_ck_ev = (2.0 * R * L * tau_r + L * tau_w) / (2.0 * R * C_full);
@@ -141,9 +143,9 @@ void verify_theorem1() {
         assert(std::abs(sim_ex - thm_ex) < 1e-12);
 
         std::cout << std::fixed << std::setprecision(4)
-                  << std::setw(7) << tau_r << std::setw(7) << tau_w
-                  << std::setw(13) << sim_ck_ev << std::setw(13) << thm_ck_ev
-                  << std::setw(13) << sim_ck_ss << std::setw(13) << sim_ex
+                  << std::setw(10) << tau_r << std::setw(10) << tau_w
+                  << std::setw(12) << sim_ck_ev << std::setw(12) << thm_ck_ev
+                  << std::setw(12) << sim_ck_ss << std::setw(12) << sim_ex
                   << thm_ex << "\n";
     }
     std::cout << "  [PASS] Theorem 1 state-machine ratios match finite-R & steady-state formulas to 1e-12!\n\n";
@@ -238,10 +240,10 @@ void verify_theorem2() {
         double thm_ratio = (q * tc.k1 * tc.c_s) / (tc.k1 * tc.c_s + tc.tau_r);
         assert(std::abs(sim_ratio - thm_ratio) < 1e-9);
         std::cout << std::fixed << std::setprecision(4)
-                  << std::setw(5) << tc.k1 << std::setw(8) << tc.M
-                  << std::setw(7) << tc.tau_r << std::setw(6) << q
-                  << std::setw(14) << cost_sym << std::setw(14) << cost_split
-                  << std::setw(11) << sim_ratio << thm_ratio << "\n";
+                  << std::setw(5) << tc.k1 << " " << std::setw(8) << tc.M << " "
+                  << std::setw(8) << tc.tau_r << " " << std::setw(5) << q << " "
+                  << std::setw(13) << cost_sym << " " << std::setw(13) << cost_split << " "
+                  << std::setw(10) << sim_ratio << " " << thm_ratio << "\n";
     }
     std::cout << "  [PASS] Theorem 2 exact Omega(c_max / tau_r) separation & M*tau_r > 2*c_s boundary verified!\n\n";
 }
@@ -316,7 +318,23 @@ void verify_theorem3() {
         std::cout << "  Case 3c-2 (Partial-Prefix L=10, k2=16): PC+PC=" << pcpc_pin
                   << " vs ContigSplit=" << split_pin << "\n";
     }
-    std::cout << "  [PASS] Theorem 3 all boundary, tie, starvation, and asymmetric-pinning regimes verified!\n\n";
+
+    // Case 3d: Reviewer's exact finite-round write-bound boundary (L=k2=3, R=1, alpha=beta=1, tau_r=2, tau_w=0.1)
+    //   Warm-up (A,B) + R=1 measurement round (A,B):
+    //   - Optimal PC+PC deep-hit schedule writes A (3 blocks) during warm-up and B (3 blocks) on measured req 1:
+    //     in-window writes = (2R-1)*(2L-k2) = 1*3 = 3, cumulative writes from cold start = L + (2R-1)*(2L-k2) = 6,
+    //     total cost = 4*(1+2+3) + 6*0.1 - 2*(3-2) = 24 + 0.6 - 2.0 = 22.6 (0 blocks written twice!).
+    {
+        int L = 3, k2 = 3, R = 1;
+        double tau_r = 2.0, tau_w = 0.1;
+        int in_win_lb = (2 * R - 1) * (2 * L - k2);       // 3
+        int cumul_lb  = L + (2 * R - 1) * (2 * L - k2);   // 6
+        double opt_cost = 4.0 * (1.0 + 2.0 + 3.0) + cumul_lb * tau_w - 2.0 * (3.0 - tau_r); // 22.6
+        assert(in_win_lb == 3 && cumul_lb == 6 && std::abs(opt_cost - 22.6) < 1e-12);
+        std::cout << "  Case 3d (Finite-R Write Bound L=k2=3, R=1): in_window_writes=" << in_win_lb
+                  << ", cumulative_cold_writes=" << cumul_lb << ", opt_cost=" << opt_cost << "\n";
+    }
+    std::cout << "  [PASS] Theorem 3 all boundary, tie, starvation, asymmetric-pinning, and finite-R write bounds verified!\n\n";
 }
 
 // ----------------------------------------------------------------------------

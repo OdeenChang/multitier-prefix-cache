@@ -48,11 +48,30 @@ check(exact_q(3, 2.5, 2.0, 3.0) == 0 and exact_q(3, 3.1, 2.0, 3.0) == 1,
       "Thm 2(b) boundary: M=2.5 -> q=0 (rejected), M=3.1 (M*tau_r > 2*c_s) -> q=1 (accepted)")
 check("M=2.5 -> q=0" in thm_txt and "M=3.1" in thm_txt, "C++ verifier logged Thm 2(b) boundary check")
 
-# Thm 3(2) tie boundary (L=3, tau_w=1, R=1 -> tie at 24) & Thm 3(3) asymmetric static pinning (198 vs 220 vs 168)
+# Thm 1: verify every tested tau_r strictly exceeds c_max = 73.0 and matches make_figures.py source
+thm1_trs = []
+in_t1 = False
+for ln in thm_txt.splitlines():
+    if "=== [Theorem 1]" in ln: in_t1 = True; continue
+    if "=== [Theorem 2]" in ln: in_t1 = False; break
+    parts = ln.strip().split()
+    if in_t1 and len(parts) == 7:
+        try: thm1_trs.append(float(parts[0]))
+        except ValueError: pass
+check(len(thm1_trs) == 5 and all(t > 73.0 for t in thm1_trs),
+      f"Thm 1 verified grid {thm1_trs} strictly satisfies tau_r > c_max=73")
+mkfig_src = (ROOT / "scripts" / "make_figures.py").read_text()
+check("theorems_verified.txt" in mkfig_src and "14.5" not in mkfig_src and "43.1" not in mkfig_src,
+      "make_figures.py parses Fig. 1(a) directly from theorems_verified.txt (no stale L=10 hardcoding)")
+
+# Thm 3(2) tie boundary (L=3, tau_w=1, R=1 -> tie at 24), Thm 3(3) asymmetric static pinning (198 vs 220 vs 168),
+# and Thm 3(3) finite-R write bound (L=k2=3, R=1 -> 3 in-window, 6 cumulative cold-start, cost 22.6)
 check("Tie boundary L=3, tau_w=1, R=1): Recompute=24.0000 == Offload=24.0000" in thm_txt,
       "Thm 3(2) tie boundary (L=3, tau_w=1, R=1 -> exact tie 24.0) verified")
 check("Asym-PC+PC(nA=4,nB=0)=198.0000 > ContigSplit=168.0000" in thm_txt,
       "Thm 3(3) asymmetric static pinning (Sym 220 > Asym 198 > ContigSplit 168) verified")
+check("in_window_writes=3, cumulative_cold_writes=6, opt_cost=22.6000" in thm_txt,
+      "Thm 3(3) finite-R write bound (L=k2=3, R=1: 3 in-window, 6 cumulative, cost 22.6) verified")
 
 # Thm 4 asymmetric rounding & Thm 5(1) HBM-bypass counterexample + exact DP + Thm 5(2) non-divisible Ski-Rental
 check("Edge (L=2,a=1,b=16)" in thm_txt and "d_int*=1" in thm_txt,

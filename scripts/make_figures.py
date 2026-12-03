@@ -66,38 +66,63 @@ def load_csv(path):
 # ============================================================================
 def make_fig1():
     milp = json.loads((RES / "exact_2tier_milp_v2.json").read_text())
+    thm_lines = (RES / "theorems_verified.txt").read_text().splitlines()
+
+    # Parse exact verified Theorem 1 (L=64, R=50, alpha=10, beta=1, tau_r > c_max=73)
+    # and Theorem 2 (k1=4, M in {10..160}) directly from results/theorems_verified.txt!
+    tr_vals, r_thm1_ck_ev, r_thm1_ex = [], [], []
+    M_vals, r_thm2 = [], []
+    sec = 0
+    for ln in thm_lines:
+        s = ln.strip()
+        if s.startswith("=== [Theorem 1]"):
+            sec = 1; continue
+        elif s.startswith("=== [Theorem 2]"):
+            sec = 2; continue
+        elif s.startswith("=== [Theorem 3]"):
+            sec = 3; continue
+        parts = s.split()
+        if sec == 1 and len(parts) == 7:
+            try:
+                tr_vals.append(float(parts[0]))
+                r_thm1_ck_ev.append(float(parts[2]))  # CK-EvSim (finite-R eviction-time!)
+                r_thm1_ex.append(float(parts[5]))     # Ex-Sim
+            except ValueError:
+                pass
+        elif sec == 2 and len(parts) == 8:
+            try:
+                if int(parts[0]) == 4:
+                    M_vals.append(float(parts[1]))
+                    r_thm2.append(float(parts[6]))    # Sim Ratio
+            except ValueError:
+                pass
+    tr_vals = np.array(tr_vals)
+    r_thm1_ck_ev = np.array(r_thm1_ck_ev)
+    r_thm1_ex = np.array(r_thm1_ex)
+    M_vals = np.array(M_vals)
+    r_thm2 = np.array(r_thm2)
 
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(7.2, 2.75), dpi=300)
 
-    # Panel (a): Verified Theorem 1 & Theorem 2 Adversarial Cost Ratios
-    # Theorem 1: alpha=10, beta=1, L=10 (avg_c = 14.5), tau_r in [20..500]
-    tr_vals = np.array([20, 50, 100, 200, 500], dtype=float)
-    r_thm1_ck = tr_vals / 14.5
-    r_thm1_ex = (1.25 * tr_vals) / 14.5
-
-    # Theorem 2: k1=4, tau_r=100, c_s=101, exact verified q values for M in {10, 20, 40, 80, 160}
-    M_vals = np.array([10, 20, 40, 80, 160], dtype=float)
-    q_vals = np.array([6, 14, 29, 59, 118], dtype=float)
-    r_thm2 = (q_vals * 4.0 * 101.0) / (4.0 * 101.0 + 100.0)
-
+    # Panel (a): Verified Theorem 1 (L=64, R=50) & Theorem 2 (k1=4) Adversarial Cost Ratios
     ax1.plot(M_vals, r_thm2, "o-", color="#9467bd", lw=1.8, ms=4.5,
-             label=r"Thm. 2: $\mathrm{Sym\text{-}LL}\,/\,\mathrm{SplitTier}$ vs. $M=c_{\max}/\tau_r$")
+             label=r"Thm. 2: $\mathrm{Sym\text{-}LL}\,/\,\mathrm{SplitTier}$ ($k_1{=}4$, vs. $M$)")
     ax1.plot(tr_vals / 10.0, r_thm1_ex, "s--", color="#d62728", lw=1.6, ms=4.2,
-             label=r"Thm. 1: $\mathrm{Blind\text{-}Ex}\,/\,\mathrm{No\text{-}T2}$ vs. $\tau_r/\alpha$")
-    ax1.plot(tr_vals / 10.0, r_thm1_ck, "^:", color="#ff7f0e", lw=1.6, ms=4.2,
-             label=r"Thm. 1: $\mathrm{Blind\text{-}CK}\,/\,\mathrm{No\text{-}T2}$ vs. $\tau_r/\alpha$")
+             label=r"Thm. 1: $\mathrm{Blind\text{-}Ex}\,/\,\mathrm{No\text{-}T2}$ ($L{=}64$, vs. $\tau_r/\alpha$)")
+    ax1.plot(tr_vals / 10.0, r_thm1_ck_ev, "^:", color="#ff7f0e", lw=1.6, ms=4.2,
+             label=r"Thm. 1: $\mathrm{Blind\text{-}CK\text{-}ev}\,/\,\mathrm{No\text{-}T2}$ ($L{=}64,R{=}50$)")
     ax1.set_xscale("log")
     ax1.set_yscale("log")
-    ax1.set_ylim(1.1, 280)
-    ax1.set_xlim(1.6, 260)
+    ax1.set_ylim(1.4, 650)
+    ax1.set_xlim(6.5, 290)
     ax1.set_xlabel(r"Asymmetry Scale ($M = c_{\max}/\tau_r$ or $\tau_r/\alpha$)")
-    ax1.set_ylabel("Exact Worst-Case Cost Ratio (×)")
+    ax1.set_ylabel("Exact Verified Cost Ratio (×)")
     ax1.set_title("(a) Exact Adversarial Separations (Thms. 1 & 2)")
-    ax1.legend(loc="upper left", frameon=True, framealpha=0.95, fontsize=6.8)
-    ax1.annotate("94.6×", xy=(160, 94.5873), xytext=(110, 130),
-                 fontsize=7.3, fontweight="bold", color="#9467bd")
-    ax1.annotate("43.1×", xy=(50, 43.1034), xytext=(55, 24),
-                 fontsize=7.3, fontweight="bold", color="#d62728")
+    ax1.legend(loc="upper left", frameon=True, framealpha=0.95, fontsize=6.0)
+    ax1.annotate(f"{r_thm2[-1]:.1f}×", xy=(M_vals[-1], r_thm2[-1]), xytext=(168, 92),
+                 fontsize=7.2, fontweight="bold", color="#9467bd", va="center")
+    ax1.annotate(f"{r_thm1_ex[-1]:.1f}×", xy=(tr_vals[-1] / 10.0, r_thm1_ex[-1]), xytext=(158, 44),
+                 fontsize=7.2, fontweight="bold", color="#d62728", va="center")
 
     # Panel (b): Exact HiGHS 2-Tier MILP (Theorem 3, CopyKeep & Exclusive)
     ck_rows = [x for x in milp if x["instance"] == "Thm3_2Chain_CopyKeep"]

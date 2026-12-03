@@ -1,23 +1,23 @@
 === [Theorem 1] Blind-PC+PC State-Machine Verification (L=64, R=50) ===
-tau_r  tau_w  CK-EvSim     CK-EvThm     CK-SSSim     Ex-Sim       Ex-Thm
-60.000015.00001.4494       1.4494       1.4458       1.8072       1.8072
-120.000030.00002.8988       2.8988       2.8916       3.6145       3.6145
-250.000062.50006.0392       6.0392       6.0241       7.5301       7.5301
-500.0000125.000012.0783      12.0783      12.0482      15.0602      15.0602
-1500.0000375.000036.2349      36.2349      36.1446      45.1807      45.1807
+tau_r     tau_w     CK-EvSim    CK-EvThm    CK-SSSim    Ex-Sim      Ex-Thm
+80.0000   20.0000   1.9325      1.9325      1.9277      2.4096      2.4096
+160.0000  40.0000   3.8651      3.8651      3.8554      4.8193      4.8193
+320.0000  80.0000   7.7301      7.7301      7.7108      9.6386      9.6386
+640.0000  160.0000  15.4602     15.4602     15.4217     19.2771     19.2771
+1500.0000 375.0000  36.2349     36.2349     36.1446     45.1807     45.1807
   [PASS] Theorem 1 state-machine ratios match finite-R & steady-state formulas to 1e-12!
 
 === [Theorem 2] Uncapped Sym-Landlord vs. Telescoping SplitTier-LL (Single-Object) ===
   Boundary check (k1=3, tau_r=2, c_s=3): M=2.5 -> q=0 (rejected), M=3.1 (M*tau_r=6.2 > 2*c_s=6.0) -> q=1 (accepted)
 k1   M=cD/tr tau_r  q     Sym-LL Cost   Split-LL Cost Sim Ratio  Thm Ratio
-3    3.1000  2.0000 1     450.0000      550.0000      0.8182     0.8182
-2    10.0000 100.00004     40400.0000    15100.0000    2.6755     2.6755
-4    10.0000 100.00006     121200.0000   25200.0000    4.8095     4.8095
-4    20.0000 100.000014    282800.0000   25200.0000    11.2222    11.2222
-4    40.0000 100.000029    585800.0000   25200.0000    23.2460    23.2460
-4    80.0000 100.000059    1191800.0000  25200.0000    47.2937    47.2937
-4    160.0000100.0000118   2383600.0000  25200.0000    94.5873    94.5873
-8    40.0000 100.000034    1373600.0000  45400.0000    30.2555    30.2555
+3     3.1000   2.0000   1     450.0000      550.0000      0.8182     0.8182
+2     10.0000  100.0000 4     40400.0000    15100.0000    2.6755     2.6755
+4     10.0000  100.0000 6     121200.0000   25200.0000    4.8095     4.8095
+4     20.0000  100.0000 14    282800.0000   25200.0000    11.2222    11.2222
+4     40.0000  100.0000 29    585800.0000   25200.0000    23.2460    23.2460
+4     80.0000  100.0000 59    1191800.0000  25200.0000    47.2937    47.2937
+4     160.0000 100.0000 118   2383600.0000  25200.0000    94.5873    94.5873
+8     40.0000  100.0000 34    1373600.0000  45400.0000    30.2555    30.2555
   [PASS] Theorem 2 exact Omega(c_max / tau_r) separation & M*tau_r > 2*c_s boundary verified!
 
 === [Theorem 3] Payback Boundary, Strict Starvation & Asymmetric Static Pinning ===
@@ -26,7 +26,8 @@ k1   M=cD/tr tau_r  q     Sym-LL Cost   Split-LL Cost Sim Ratio  Thm Ratio
   Case 3b (Strict Starvation k2=10 <= d_r*+1=11): PC+PC=136.0000 vs ContigSplit=121.0000
   Case 3c-1 (Asym Static Pin L=4, k2=4, tau_w=2, R=10): Sym-PC+PC=220.0000 > Asym-PC+PC(nA=4,nB=0)=198.0000 > ContigSplit=168.0000
   Case 3c-2 (Partial-Prefix L=10, k2=16): PC+PC=34.0000 vs ContigSplit=19.0000
-  [PASS] Theorem 3 all boundary, tie, starvation, and asymmetric-pinning regimes verified!
+  Case 3d (Finite-R Write Bound L=k2=3, R=1): in_window_writes=3, cumulative_cold_writes=6, opt_cost=22.6000
+  [PASS] Theorem 3 all boundary, tie, starvation, asymmetric-pinning, and finite-R write bounds verified!
 
 === [Theorem 4] Parallel Compute-IO Overlap Minimax (Exact Discrete Check) ===
   Standard (L=128)     d_cont=79.2906  d_int*=79   T_par=3920.0000
